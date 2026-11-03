@@ -1,0 +1,12 @@
+# Copy this file to .Renviron (already gitignored, never committed) and fill in real values.
+# R reads .Renviron automatically at startup when it lives in the project root.
+
+# Your own CDS/ECMWF API key. Get one at: https://cds.climate.copernicus.eu/how-to-api
+# Each person running this pipeline sets their OWN key here — never share one key across users,
+# and never commit a real value.
+CDS_API_KEY=your-cds-api-key-here
+
+# Only needed on a machine where here::here() cannot auto-detect the project root
+# (no .Rproj / .git / .here marker in the checkout, e.g. a bare directory on a remote server).
+# Not needed on this machine's own checkout, where here::here() already finds ERA5_WeatherData.Rproj.
+# ERA5_PROJECT_ROOT=/absolute/path/to/your/checkout
