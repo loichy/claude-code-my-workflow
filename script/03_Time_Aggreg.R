@@ -321,8 +321,10 @@ monthly <- df[
     max = max(temp_C, na.rm = TRUE),
     mean = mean(temp_C, na.rm = TRUE),
     sd = sd(temp_C, na.rm = TRUE),
-    cold_days = sum(temp_C < p0.10, na.rm=T), # remove NA as there is one for leap years (29th of feb has no percentiles)
-    hot_days = sum(temp_C > p0.90, na.rm=T)
+    # na.rm for a day with no percentile; NA when no day of the group has one
+    # (daily_mean: 02 computes no daily_mean percentiles), not a false 0
+    cold_days = if (all(is.na(p0.10))) NA_integer_ else sum(temp_C < p0.10, na.rm = TRUE),
+    hot_days  = if (all(is.na(p0.90))) NA_integer_ else sum(temp_C > p0.90, na.rm = TRUE)
   ),
   by = .(x, y, year, month, statistic)
 ][, freq := "monthly"]
@@ -335,8 +337,8 @@ quarterly <- df[
     max = max(temp_C, na.rm = TRUE),
     mean = mean(temp_C, na.rm = TRUE),
     sd = sd(temp_C, na.rm = TRUE),
-    cold_days = sum(temp_C < p0.10, na.rm = T), # remove NA as there is one for leap years (29th of feb has no percentiles)
-    hot_days = sum(temp_C > p0.90, na.rm = T)
+    cold_days = if (all(is.na(p0.10))) NA_integer_ else sum(temp_C < p0.10, na.rm = TRUE), # see monthly
+    hot_days  = if (all(is.na(p0.90))) NA_integer_ else sum(temp_C > p0.90, na.rm = TRUE)
   ),
   by = .(x, y, year, quarter, statistic)
 ][, freq := "quarterly"]
@@ -349,8 +351,8 @@ yearly <- df[
     max = max(temp_C, na.rm = TRUE),
     mean = mean(temp_C, na.rm = TRUE),
     sd = sd(temp_C, na.rm = TRUE),
-    cold_days = sum(temp_C < p0.10, na.rm=T), # remove NA as there is one for leap years (29th of feb has no percentiles)
-    hot_days = sum(temp_C > p0.90, na.rm=T)
+    cold_days = if (all(is.na(p0.10))) NA_integer_ else sum(temp_C < p0.10, na.rm = TRUE), # see monthly
+    hot_days  = if (all(is.na(p0.90))) NA_integer_ else sum(temp_C > p0.90, na.rm = TRUE)
   ),
   by = .(x, y, year, statistic)
 ][, freq := "yearly"]
@@ -473,9 +475,21 @@ gsl_yearly <- compute_gsl_dt(
   min_spell_days = 6
 )
 
-# Attach to yearly table
+# Attach to yearly table. On the OUTPUT columns only, a season that started
+# and never closed gets gsl_end_doy = last doy + 1 (= start + gsl_days), so
+# gsl_days = gsl_end_doy - gsl_start_doy on every row and the spatial mean of
+# gsl_end_doy is not taken over the closed seasons only. gsl_yearly itself
+# keeps NA: the gs_etccdi windows below rely on it (NA end = to year end).
+gsl_out <- copy(gsl_yearly)
+open_season <- gsl_out[, which(!is.na(gsl_start_doy) & is.na(gsl_end_doy))]
+if (length(open_season) > 0L) {
+  end_fill <- gsl_out$gsl_start_doy[open_season] + gsl_out$gsl_days[open_season]
+  set(gsl_out, i = open_season, j = "gsl_end_doy",
+      value = if (is.integer(gsl_out$gsl_end_doy)) as.integer(end_fill) else as.numeric(end_fill))
+}
 yearly <- yearly %>%
-  left_join(gsl_yearly, by = c("x", "y", "year"))
+  left_join(gsl_out, by = c("x", "y", "year"))
+rm(gsl_out, open_season)
 
 # ggplot(gsl_yearly, aes(x = x, y = y, fill = gsl_days)) +
 #   geom_tile() +
@@ -881,8 +895,8 @@ weekly <- df_week[
     max = max(temp_C, na.rm = TRUE),
     mean = mean(temp_C, na.rm = TRUE),
     sd = sd(temp_C, na.rm = TRUE),
-    cold_days = sum(temp_C < p0.10, na.rm = T), # remove NA as there is one for leap years (29th of feb has no percentiles)
-    hot_days = sum(temp_C > p0.90, na.rm = T)
+    cold_days = if (all(is.na(p0.10))) NA_integer_ else sum(temp_C < p0.10, na.rm = TRUE), # see monthly
+    hot_days  = if (all(is.na(p0.90))) NA_integer_ else sum(temp_C > p0.90, na.rm = TRUE)
   ),
   by = .(x, y, iso_year, week, week_start, statistic)
 ][, freq := "weekly"]

@@ -1230,6 +1230,30 @@ as_float32_table <- function(dt, cols) {
 }
 
 #===============================================================================
+# NA-aware weighted mean, used per unit x column by spatial_agg_era5().
+#
+# Purpose:
+#   Weighted mean of the cells with a value, weights renormalised over those
+#   cells; NA when every cell is NA. When no cell is NA the weights already
+#   sum to 1 (build_spatial_weights_dt()), so the plain weighted sum is
+#   returned -- bit-identical to the previous sum(z * weight, na.rm = TRUE).
+#
+# Arguments:
+#   z : numeric vector of cell values for one unit
+#   w : numeric vector of the matching weights (sum to 1 over the unit)
+#
+# Returns:
+#   a double of length 1
+#===============================================================================
+
+weighted_mean_na <- function(z, w) {
+  ok <- !is.na(z)
+  if (all(ok)) return(sum(z * w))
+  if (!any(ok)) return(NA_real_)
+  sum(z[ok] * w[ok]) / sum(w[ok])
+}
+
+#===============================================================================
 # Spatial aggregation of prepared weather data to ONE spatial level at a time.
 #
 # Purpose:
@@ -1339,8 +1363,8 @@ spatial_agg_era5 <- function(
     # value columns to aggregate, decided over ALL years so that every year
     # partition of an output has the same columns. Value columns that are
     # entirely NA at a frequency over the whole period are dropped (e.g. the
-    # yearly-only growing-season columns on monthly rows): the weighted sum
-    # below uses na.rm = TRUE, which would turn them into misleading 0s.
+    # yearly-only growing-season columns on monthly rows): they would only
+    # come out as all-NA columns in the output.
     freq_cols <- list()
     for (f in year_files) {
       d <- readRDS(f)
@@ -1418,8 +1442,14 @@ spatial_agg_era5 <- function(
         for (vars in var_chunks) {
           sub_df   <- df_yr[, c(key_cols, vars), with = FALSE]
           weighted <- weights[sub_df, on = .(x, y), allow.cartesian = TRUE, nomatch = 0L]
+          # NA-aware weighted mean: weights are renormalised over the cells
+          # with a value, and a unit whose cells are all NA stays NA. Weights
+          # sum to 1 per unit, so columns without NA are unchanged; the old
+          # sum(z * weight, na.rm = TRUE) counted NA cells as 0 (e.g. "no
+          # late-frost event" doy, "season never ends" gsl_end_doy, missing
+          # daily_mean normals all came out as 0 or pulled towards 0).
           out <- weighted[,
-                          lapply(.SD, function(z) sum(z * weight, na.rm = TRUE)),
+                          lapply(.SD, weighted_mean_na, w = weight),
                           by = grouping_vars,
                           .SDcols = vars
           ]
