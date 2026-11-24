@@ -1,0 +1,816 @@
+---
+title: "ERA5-Land Weather Data for France"
+subtitle: "A guide to the variables, by spatial level and time frequency"
+author: "Loic Henry — Université Paris-Dauphine – PSL"
+date: today
+date-format: "D MMMM YYYY"
+params:
+  run_tag: "2023_2024_reference_2023_2024"
+  map_level: "pra"
+format:
+  pdf:
+    documentclass: article
+    papersize: a4
+    fontsize: 11pt
+    geometry: margin=2cm
+    toc: true
+    toc-depth: 2
+    toc-title: "Contents"
+    number-sections: true
+    colorlinks: true
+    linkcolor: "blue"
+    fig-pos: "H"
+    tbl-cap-location: top
+    include-in-header:
+      text: |
+        \usepackage{booktabs}
+        \usepackage{longtable}
+        \usepackage{array}
+        \usepackage{float}
+        \usepackage{xcolor}
+        \setlength{\parskip}{0.45em}
+        \setlength{\parindent}{0pt}
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+# Variable definitions in this document are written from the pipeline code;
+# the source of each one is given in a comment next to its table
+# (file:line at commit 4e56444).
+suppressPackageStartupMessages({
+  library(arrow); library(dplyr); library(data.table); library(sf)
+  library(ggplot2); library(patchwork); library(knitr); library(kableExtra)
+})
+root      <- here::here()
+final_dir <- file.path(root, "data", "final")
+tag       <- params$run_tag
+tag_num   <- as.integer(regmatches(tag, gregexpr("[0-9]{4}", tag))[[1]])
+y1 <- tag_num[1]; y2 <- tag_num[2]; r1 <- tag_num[3]; r2 <- tag_num[4]
+
+levels_all <- c(communes = "Communes", codes_postaux = "Postal codes",
+                pra = "Small agricultural regions (PRA)", ra = "Agricultural regions (RA)")
+freqs_all  <- c("yearly", "quarterly", "monthly", "weekly")
+ds_dir  <- function(var, lvl, fr) file.path(final_dir, sprintf("era5_%s_%s_%s_%s", var, lvl, fr, tag))
+ds_open <- function(var, lvl, fr) open_dataset(ds_dir(var, lvl, fr))
+
+theme_guide <- theme_minimal(base_size = 9) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+        plot.title = element_text(face = "bold", size = 9))
+
+# --- Tables: light markdown -> LaTeX, so that long column names can wrap at "_"
+texcode <- function(x) {
+  x <- gsub("([%&#$])", "\\\\\\1", x)
+  x <- gsub("_", "\\\\_\\\\allowbreak{}", x)
+  x <- gsub("<", "\\\\textless{}", x); x <- gsub(">", "\\\\textgreater{}", x)
+  paste0("\\texttt{", x, "}")
+}
+md2tex <- function(s) {
+  vapply(s, function(one) {
+    parts <- strsplit(one, "`", fixed = TRUE)[[1]]
+    out <- vapply(seq_along(parts), function(i) {
+      p <- parts[i]
+      if (i %% 2 == 0) return(texcode(p))
+      p <- gsub("([%&#_$])", "\\\\\\1", p)
+      p <- gsub("\\*\\*(.+?)\\*\\*", "\\\\textbf{\\1}", p, perl = TRUE)
+      p <- gsub("\\*(.+?)\\*", "\\\\emph{\\1}", p, perl = TRUE)
+      p <- gsub("≥", "\\\\ensuremath{\\\\geq}", p)
+      p <- gsub("≤", "\\\\ensuremath{\\\\leq}", p)
+      p
+    }, character(1))
+    paste(out, collapse = "")
+  }, character(1), USE.NAMES = FALSE)
+}
+# rows: list of character vectors; header: column names; widths: LaTeX widths
+tab <- function(rows, header, widths, caption = NULL, size = 9) {
+  df <- as.data.frame(do.call(rbind, rows), stringsAsFactors = FALSE)
+  df[] <- lapply(df, md2tex)
+  names(df) <- header
+  k <- kbl(df, format = "latex", booktabs = TRUE, escape = FALSE, caption = caption,
+           linesep = "\\addlinespace[3pt]")
+  for (j in seq_along(widths)) k <- column_spec(k, j, width = widths[j])
+  kable_styling(k, font_size = size, latex_options = "HOLD_position")
+}
+deftab <- function(rows) tab(rows, c("Column", "Definition", "Unit", "Freq."),
+                             c("4.2cm", "8.0cm", "1.5cm", "1.6cm"))
+```
+
+\newpage
+
+# What this dataset is
+
+This dataset gives daily-based weather indicators for metropolitan France, summarised over
+years, quarters, months and weeks, for four kinds of administrative and agricultural areas:
+communes, postal codes, small agricultural regions (*petites régions agricoles*, PRA) and
+agricultural regions (*régions agricoles*, RA).
+
+The underlying weather data is **ERA5-Land**, a reanalysis produced by the European Centre for
+Medium-Range Weather Forecasts (ECMWF) and distributed by the Copernicus Climate Change
+Service. A reanalysis combines a weather model with past observations to reconstruct the
+weather everywhere on a regular grid, every hour, back to 1950. ERA5-Land has a horizontal
+resolution of 0.1° (about 9 km); over metropolitan France this gives 6,561 land grid cells.
+
+Three daily series are used for each grid cell:
+
+- **daily minimum temperature** at 2 m (°C);
+- **daily maximum temperature** at 2 m (°C);
+- **daily total precipitation** (mm).
+
+A **daily mean temperature** is derived from the minimum and maximum (see
+@sec-statistic). Every indicator in the dataset is computed first for each grid cell, then
+averaged over the cells that make up each area.
+
+```{r period-text}
+period_txt <- sprintf("%d–%d", y1, y2)
+ref_txt    <- sprintf("%d–%d", r1, r2)
+```
+
+This edition covers the years **`r period_txt`**. Many variables are also given as a
+**climate normal**: their average over the **reference period `r ref_txt`**, so that each
+year, month or week can be compared with what is usual for the same place and the same time
+of year.
+
+# How the data is organised
+
+## Datasets
+
+The data is split into **32 datasets**: two variable groups (temperature, precipitation) ×
+four spatial levels × four time frequencies. Each dataset is a folder named
+
+```
+era5_<variable>_<level>_<frequency>_<tag>
+```
+
+where `<tag>` gives the period and the reference period, here `` `r tag` ``. For example,
+`era5_temperature_communes_monthly_<tag>` holds monthly temperature indicators for every
+commune. Inside a dataset folder there is one sub-folder per year (`year=2023/`,
+`year=2024/`, ...), each holding one Parquet file. Parquet is a compressed, column-oriented
+file format that R, Python and most database tools can read. Values are stored as 32-bit
+floating-point numbers (about seven significant digits), so a value written as 13.4 may read
+back as 13.3999996.
+
+## Spatial levels
+
+```{r units}
+unit_tab <- rbindlist(lapply(names(levels_all), function(l) {
+  d <- ds_dir("temperature", l, "yearly")
+  n <- if (dir.exists(d)) {
+    nrow(ds_open("temperature", l, "yearly") |> filter(year == y1) |>
+           distinct(unit_id) |> collect())
+  } else NA_integer_
+  data.table(level = l, units = n)
+}))
+id_txt <- c(communes = "INSEE commune code; label = commune name",
+            codes_postaux = "internal identifier; label = postal code",
+            pra = "PRA code; label = PRA name",
+            ra = "RA name (no separate label)")
+method_txt <- c(communes = "the 4 grid cells nearest to the commune centre, weighted by inverse distance",
+                codes_postaux = "all grid cells overlapping the area, weighted by the overlap",
+                pra = "all grid cells overlapping the area, weighted by the overlap",
+                ra = "all grid cells overlapping the area, weighted by the overlap")
+tab(lapply(names(levels_all), function(l) c(
+      sprintf("%s (`%s`)", levels_all[[l]], l),
+      format(unit_tab[level == l, units], big.mark = ","), id_txt[[l]], method_txt[[l]])),
+    c("Level (folder name)", "Units", "\\texttt{unit\\_id} / \\texttt{unit\\_label}", "Grid cells used per unit"),
+    c("4.4cm", "1.3cm", "4.6cm", "5.8cm"), caption = "Spatial levels")
+```
+
+Each area is identified by `unit_id`, with a readable name in `unit_label`. The value of an
+area is a weighted average of the values of its grid cells. Communes are usually smaller
+than a grid cell, so they take the 4 grid cells closest to their centre, weighted by inverse
+distance. Larger areas take every grid cell they overlap, weighted by the share of the
+cell that lies inside the area. How this is done is the subject of the second booklet
+(data preparation).
+
+## Time frequencies {#sec-freq}
+
+```{r freq-table}
+tab(list(
+  c("`yearly`", "calendar year, 1 January – 31 December", "`year`"),
+  c("`quarterly`", "Q1 = Jan–Mar, Q2 = Apr–Jun, Q3 = Jul–Sep, Q4 = Oct–Dec", "`year`, `quarter` (1–4)"),
+  c("`monthly`", "calendar month", "`year`, `month` (1–12)"),
+  c("`weekly`", "ISO 8601 week, Monday to Sunday", "`year` (ISO year), `week` (1–53), `week_start` (date of the Monday)")),
+  c("Frequency", "Period of a row", "Time columns"), c("2.2cm", "7.2cm", "6.8cm"))
+```
+
+Weekly rows follow the ISO 8601 calendar used by most statistical offices: a week runs from
+Monday to Sunday, week 1 is the week that contains 4 January, and a year has 52 or 53 weeks.
+On weekly rows `year` is the **ISO year**, which can differ from the calendar year for the
+first and last days of December and January (for instance, Monday 30 December 2024 starts
+week 1 of ISO year 2025). Only complete weeks are kept: a week cut by the start or the end
+of the whole data period is dropped. The time columns that do not apply to a frequency are
+empty (`month` and `quarter` are empty on yearly rows, for example).
+
+## How much data, and how to keep extracts small
+
+```{r sizes}
+size_tab <- rbindlist(lapply(names(levels_all), function(l) rbindlist(lapply(freqs_all, function(fr)
+  rbindlist(lapply(c("temperature", "precipitation"), function(v) {
+    d <- ds_dir(v, l, fr)
+    if (!dir.exists(d)) return(NULL)
+    ds <- open_dataset(d)
+    files <- list.files(d, pattern = "\\.parquet$", recursive = TRUE, full.names = TRUE)
+    n_years <- length(list.dirs(d, recursive = FALSE))
+    rows <- ds |> count() |> collect() |> pull(n)
+    data.table(level = l, freq = fr, var = v, cols = length(ds$schema$names),
+               rows_year = rows / n_years, mb_year = sum(file.size(files)) / n_years / 1e6)
+  }))))))
+sw <- dcast(size_tab, level + freq ~ var, value.var = c("cols", "rows_year", "mb_year"))
+sw[, level := factor(level, names(levels_all))][, freq := factor(freq, freqs_all)]
+setorder(sw, level, freq)
+fmt <- function(x) format(round(x), big.mark = ",")
+kbl(sw[, .(Level = as.character(level), Frequency = as.character(freq),
+           c1 = cols_temperature, r1 = fmt(rows_year_temperature), m1 = sprintf("%.1f", mb_year_temperature),
+           c2 = cols_precipitation, r2 = fmt(rows_year_precipitation), m2 = sprintf("%.1f", mb_year_precipitation))],
+    format = "latex", booktabs = TRUE, linesep = "", align = "llrrrrrr",
+    col.names = c("Level", "Frequency", "Columns", "Rows / year", "MB / year", "Columns", "Rows / year", "MB / year"),
+    caption = "Size of each dataset per year of data (compressed, on disk)") |>
+  add_header_above(c(" " = 2, "Temperature" = 3, "Precipitation" = 3)) |>
+  kable_styling(font_size = 8.5, latex_options = "HOLD_position") |>
+  collapse_rows(columns = 1, latex_hline = "major", valign = "top")
+cw <- size_tab[level == "communes" & freq == "weekly" & var == "temperature"]
+cw_txt <- if (nrow(cw)) sprintf("about %s rows and %.0f MB per year",
+                                format(round(cw$rows_year, -3), big.mark = ","), cw$mb_year) else "the largest"
+```
+
+The largest datasets are the weekly and monthly temperature tables at commune level
+(weekly communes: `r cw_txt` on disk, several times more once loaded in memory). Over several
+decades, loading a whole dataset quickly reaches tens of gigabytes. Because the files are
+split by year and stored column by column, you can read **only the years, the columns
+and the rows you need**, and nothing else is loaded. This is the recommended way to work.
+
+### In R, with the `arrow` package
+
+`open_dataset()` only reads the list of files and the column names. The `filter()` and
+`select()` steps are recorded, and the data is read from disk only at `collect()`: years
+outside the range are never opened, and the columns that are not selected are never read.
+
+```{r read-example, echo=TRUE, eval=FALSE}
+library(arrow)
+library(dplyr)
+
+ds <- open_dataset("data/final/era5_temperature_communes_monthly_<tag>")
+ds$schema$names                    # the available columns (instant)
+
+tmin_2010_2020 <- ds |>
+  filter(year >= 2010, year <= 2020,        # years 2010 to 2020
+         statistic == "daily_minimum") |>   # minimum temperature only
+  select(unit_id, unit_label, year, month,  # only the columns needed
+         mean, reference_mean, cold_days,
+         starts_with("dd_above1")) |>       # dd_above10 ... dd_above19
+  collect()                                 # the data is read here
+```
+
+Before collecting, `ds |> filter(...) |> count() |> collect()` tells you how many rows you are
+about to load. To keep the daily maximum or the daily mean instead, write
+`statistic == "daily_maximum"` or `statistic == "daily_mean"`; to keep several,
+`statistic %in% c("daily_minimum", "daily_maximum")`. Areas are selected the same way, for
+example Paris and Lyon: `filter(unit_id %in% c("75056", "69123"))`. A single year is
+`filter(year == 2003)`.
+
+```{r read-run}
+# The same query run on this edition, at the level of the map figures
+ex <- ds_open("temperature", params$map_level, "monthly") |>
+  filter(year >= y1, year <= y2, statistic == "daily_minimum") |>
+  select(unit_id, unit_label, year, month, mean, reference_mean, cold_days, dd_above10) |>
+  collect() |> arrange(unit_id, year, month)
+```
+
+Run on this edition at PRA level, the same query returns `r format(nrow(ex), big.mark = ",")`
+rows and `r ncol(ex)` columns; the first rows are:
+
+```{r read-run-show}
+kbl(head(mutate(ex, unit_label = substr(unit_label, 1, 24)), 4), format = "latex",
+    booktabs = TRUE, digits = 2, linesep = "") |>
+  kable_styling(font_size = 8.5, latex_options = "HOLD_position")
+```
+
+### In Python, with `polars`
+
+```python
+import polars as pl
+
+path = "data/final/era5_temperature_communes_monthly_<tag>/**/*.parquet"
+df = (
+    pl.scan_parquet(path, hive_partitioning=True)
+      .filter(pl.col("year").is_between(2010, 2020),
+              pl.col("statistic") == "daily_minimum")
+      .select("unit_id", "unit_label", "year", "month", "mean", "cold_days")
+      .collect()
+)
+```
+
+# Reading a row {#sec-row}
+
+## One row = one area × one period × one statistic {#sec-statistic}
+
+```{r stat-counts}
+n_t <- ds_open("temperature", params$map_level, "yearly") |> filter(year == y1) |> count() |> collect() |> pull(n)
+n_u <- unit_tab[level == params$map_level, units]
+```
+
+The **temperature** datasets have three rows for each area and period, one per value of the
+`statistic` column:
+
+```{r stat-table}
+# daily_mean: 03_Time_Aggreg.R:249-271, 00_Functions.R:2054-2148 (mean_C_sine)
+tab(list(
+  c("`daily_minimum`", "daily minimum temperature (Tmin)"),
+  c("`daily_maximum`", "daily maximum temperature (Tmax)"),
+  c("`daily_mean`", "daily mean temperature, derived from Tmin and Tmax")),
+  c("\\texttt{statistic}", "Daily series the row is computed from"), c("3.6cm", "12.6cm"))
+```
+
+The daily mean is not taken from ERA5-Land directly. Within each day, temperature is assumed
+to rise along a sine curve from the minimum to the maximum, then to fall along a second sine
+curve to the next day's minimum; the daily mean is the average of this curve. It works out
+to (Tmin + 2 × Tmax + next day's Tmin) / 4, which equals (Tmin + Tmax) / 2 when two
+consecutive nights are equally cold. The same sub-daily curve is used for degree days
+(@sec-dd).
+
+At PRA level, for example, each year has `r format(n_t, big.mark = ",")` yearly temperature
+rows: `r format(n_u, big.mark = ",")` areas × 3 statistics. The **precipitation** datasets
+have a single row per area and period, with `statistic = "daily_sum"` (the daily
+precipitation total).
+
+Some temperature columns do not depend on the statistic, because they are built from Tmin and
+Tmax together or from one fixed series: degree days, late frost, and the growing-season length
+and windows. They carry **the same value on the three rows** of an area and period; take them
+from any one row. They are marked *same on all rows* in @sec-temp.
+
+Use the `statistic` column to select rows. The `variable` and `reference_period` columns are
+filled on Tmin, Tmax and precipitation rows, and empty on `daily_mean` rows.
+
+## Counts and dates are area averages
+
+Indicators are computed for each grid cell and then averaged over the cells of an area. A
+count of days for an area is therefore the **average number of days across its grid cells**,
+and need not be a whole number: `hot_days = 4.3` means that the area's cells had, on average,
+4.3 days above the threshold. Likewise, `late_frost_any` (1 if a grid cell had a late frost,
+0 otherwise) becomes, for an area, the **weighted share of its cells** that had one.
+
+Dates are given as a **day of the year** (`_doy`; 1 = 1 January, 365 or 366 = 31 December).
+When an event happens only in some cells of an area (a late frost, for example), the area's
+date is the average date over the cells where it happened. The date is empty when it happened
+in none of the cells.
+
+## Normals and anomalies
+
+Columns starting with `reference_` are **climate normals**: the same kind of quantity
+computed over the reference period `r ref_txt`, for the same area, the same statistic and the
+same time of year. A monthly row for July carries the July normal, a weekly row for week 27
+carries the week-27 normal, and a yearly row carries the normal over whole years. The
+normals are the same in every year of the dataset. An **anomaly** is the difference between a
+value and its normal, for example
+
+```r
+mutate(anomaly = mean - reference_mean)   # e.g. July 2022 against an average July
+```
+
+Normals are given for Tmin and Tmax rows only; on `daily_mean` rows the `reference_` columns,
+`cold_days` and `hot_days` are empty.
+
+## Missing values
+
+```{r na-table}
+tab(list(
+  c("`reference_*`, `cold_days`, `hot_days`", "the row is a `daily_mean` row"),
+  c("`late_frost_first_doy`, `late_frost_last_doy`", "no late-frost event in the period, in any cell of the area"),
+  c("`late_frost_last_spring_doy`", "no frost day between March and June, in any cell"),
+  c("`late_frost_warm_spell_start`", "no warm spell during the year, in any cell"),
+  c("`late_frost_intensity_ddays`", "in every cell, the last spring frost comes before any warm spell"),
+  c("`gsl_start_doy`, `gsl_end_doy`", "no growing season started during the year, in any cell"),
+  c("`reference_PREC0.90P`, `reference_PREC0.95P`, `reference_PREC0.99P`", "no wet day in that week (month, quarter) in any year of the reference period")),
+  c("Column(s)", "Empty (NA) when"), c("6.4cm", "9.8cm"))
+```
+
+# Temperature variables {#sec-temp}
+
+For each column, the tables give the definition, the unit, and the frequencies at which it
+exists: **Y** yearly, **Q** quarterly, **M** monthly, **W** weekly. "Daily value" means the
+daily series of the row's statistic (Tmin, Tmax or daily mean).
+
+## Statistics over the period
+
+```{r t-stats}
+# 03_Time_Aggreg.R:316-358 (monthly, quarterly, yearly), 891-902 (weekly)
+deftab(list(
+  c("`min`", "lowest daily value in the period (on a Tmin row: the coldest night)", "°C", "Y Q M W"),
+  c("`max`", "highest daily value in the period (on a Tmax row: the hottest day)", "°C", "Y Q M W"),
+  c("`mean`", "average of the daily values in the period", "°C", "Y Q M W"),
+  c("`sd`", "standard deviation of the daily values within the period", "°C", "Y Q M W")))
+```
+
+## Unusually cold and hot days
+
+```{r t-coldhot}
+# percentiles: 00_Functions.R:498-566 (±7-day window, type-1 quantile); 29 Feb: 03:96-130
+deftab(list(
+  c("`cold_days`", "number of days in the period whose daily value is **below the 10th percentile** of that calendar day in the reference period", "days", "Y Q M W"),
+  c("`hot_days`", "number of days whose daily value is **above the 90th percentile** of that calendar day in the reference period", "days", "Y Q M W")))
+```
+
+The percentiles are computed for each grid cell and each calendar day, from all the days of
+the reference period that fall within ±7 days of that calendar day (a 15-day window), for the
+same statistic: a Tmin row is compared with Tmin percentiles. The threshold therefore follows
+the seasons, and a "hot day" in January is a day that is warm for January. 29 February uses
+the average of the 28 February and 1 March percentiles. Over the reference period itself,
+each count averages about 10 % of the days, or about 36 days a year. Empty on `daily_mean`
+rows.
+
+## Days in 1 °C temperature bins
+
+```{r t-bins}
+# series bins 0..35: 03:359-410, 890-895; reference bins 0..30: 00_Functions.R:620-723
+deftab(list(
+  c("`days_bin_below_0`", "number of days with a daily value below 0 °C", "days", "Y Q M W"),
+  c("`days_bin_a_b`", "number of days with a daily value of at least *a* °C and below *b* °C, for the 1 °C bins `0_1`, `1_2`, ..., `34_35`", "days", "Y Q M W"),
+  c("`days_bin_above_35`", "number of days with a daily value of 35 °C or more", "days", "Y Q M W"),
+  c("`reference_days_bin_*`", "average number of days per period in each bin over the reference years; these bins stop at 30 °C (`reference_days_bin_above_30` counts 30 °C or more)", "days", "Y Q M W")))
+```
+
+The bins of a row add up to the number of days in the period (7 for a week). They describe the
+whole distribution of daily temperatures, which is useful when the effect of temperature is
+not linear, as for crop yields, energy demand or mortality.
+
+## Degree days {#sec-dd}
+
+```{r t-dd}
+# 00_Functions.R:2054-2148 (sine curve, 15 min, 1 °C bands -15..45), 2187-2209 (formula); 03:429-448, 897-901
+deftab(list(
+  c("`dd_above00` ... `dd_above35`", "degree days above *T* °C, for *T* = 0, 1, ..., 35, accumulated over the period. *Same on all rows*", "°C·days", "Y Q M W")))
+```
+
+A degree day above *T* measures by how much and for how long temperature exceeded *T*: a whole
+day spent at *T* + 3 °C counts 3 degree days, and half a day at *T* + 2 °C counts 1. The
+computation uses the sub-daily temperature curve described in @sec-statistic, in 15-minute
+steps: for each day, the time spent in each 1 °C temperature band (bands centred on whole
+degrees, for example 11.5–12.5 °C for 12 °C) is recorded, and the degree days above *T* are
+the sum, over the bands centred above *T*, of (band centre − *T*) × hours / 24.
+Because it follows the daily cycle, a day with a minimum of 6 °C and a maximum of 14 °C, whose
+mean is around 10 °C, still adds to `dd_above10` for the hours it spent above 10 °C. The
+thresholds 5 to 10 °C are usual for plant growth (growing degree days) and the thresholds
+around 30 °C for heat stress. Monthly and quarterly values add up to the yearly value (up to
+rounding).
+
+## Late frost
+
+A **late frost** is a frost that follows a warm period in spring, when vegetation has started
+to grow. In this dataset, a late-frost event is defined on the daily minimum temperature
+(Tmin), between March and June of each year:
+
+1. a **warm spell** is a run of at least 6 consecutive days with Tmin above 5 °C, within
+   March–June;
+2. the event is the **first day with Tmin below 0 °C** after the warm spell ends and before
+   the next warm spell starts. A warm spell gives at most one event.
+
+```{r t-frost}
+# events: 00_Functions.R:1768-1861 (window 3:6 set in 03:58-61); aggregation: 03:707-786, 903-927
+deftab(list(
+  c("`late_frost_n_events`", "number of late-frost events whose frost day falls in the period. *Same on all rows*", "events", "Y Q M W"),
+  c("`late_frost_any`", "1 if there is at least one event in the period, 0 otherwise; for an area, the share of its cells with an event. *Same on all rows*", "0–1", "Y Q M W"),
+  c("`late_frost_first_doy`", "day of the year of the first event in the period. *Same on all rows*", "day of year", "Y Q M W"),
+  c("`late_frost_last_doy`", "day of the year of the last event in the period. *Same on all rows*", "day of year", "Y Q M W")))
+```
+
+Since events only occur between March and June, rows for other months, quarters or weeks
+always have 0 events. Weekly rows place an event in the ISO week of its frost day.
+
+Three more yearly columns describe the **last spring frost** and how much warmth the
+vegetation had accumulated before it. They follow slightly different rules from the events
+above: the warm spell is looked for over the whole year, and the frost is the last one between
+March and June, whatever came before it.
+
+```{r t-frost2}
+# 00_Functions.R:1910-1999, called from 03:792-804 with dd_threshold = 5
+deftab(list(
+  c("`late_frost_warm_spell_start`", "day of the year on which the first warm spell of the year starts (at least 6 consecutive days with Tmin above 5 °C, at any time of the year). *Same on all rows*", "day of year", "Y"),
+  c("`late_frost_last_spring_doy`", "day of the year of the last day with Tmin below 0 °C between March and June. *Same on all rows*", "day of year", "Y"),
+  c("`late_frost_intensity_ddays`", "warmth accumulated between the start of the warm spell and the last spring frost: the sum over those days of (daily mean − 5 °C), when positive. 0 if there is no frost between March and June; empty if the last frost comes before any warm spell. *Same on all rows*", "°C·days", "Y")))
+```
+
+A high intensity means the vegetation had developed substantially before being hit by frost,
+and was therefore more exposed to damage; a low one means the frost came early in the season.
+
+## Growing season
+
+The **growing season** follows the ETCCDI definition (the international set of climate change
+indices), applied to the daily mean temperature of each grid cell and year:
+
+```{r t-gsl}
+# 00_Functions.R:1523-1600; 03:451-490 (gsl_end_doy for seasons that do not close)
+deftab(list(
+  c("`gsl_start_doy`", "first day of the first run of at least 6 consecutive days with a daily mean above 5 °C, counted from 1 January. *Same on all rows*", "day of year", "Y"),
+  c("`gsl_end_doy`", "first day of the first run of at least 6 consecutive days with a daily mean of 5 °C or less, from early July (day 183) on. If the season has not closed by 31 December: the day after the last day of the year (366, or 367 in a leap year). *Same on all rows*", "day of year", "Y"),
+  c("`gsl_days`", "growing season length, `gsl_end_doy` − `gsl_start_doy`; 0 if no season started. *Same on all rows*", "days", "Y")))
+```
+
+Five **growing-season windows** are used to summarise temperature, and precipitation
+(@sec-precip), over the part of the year that matters for crops. In the column names, `<w>`
+stands for one of:
+
+```{r t-windows}
+tab(list(
+  c("`mar_oct`", "1 March – 31 October"),
+  c("`apr_oct`", "1 April – 31 October"),
+  c("`mar_aug`", "1 March – 31 August"),
+  c("`apr_sep`", "1 April – 30 September"),
+  c("`etccdi`", "from `gsl_start_doy` to `gsl_end_doy` included, for that grid cell and year (to 31 December if the season does not close)")),
+  c("\\texttt{<w>}", "Window"), c("2.6cm", "13.6cm"))
+```
+
+```{r t-gs}
+# tmean: 03:528-603; dd and days above: 03:605-660, 00_Functions.R:2246-2263
+deftab(list(
+  c("`gs_<w>_tmean`", "average of the daily values within the window (depends on the statistic)", "°C", "Y"),
+  c("`gs_<w>_dd_above00` ... `35`", "degree days above *T* within the window, computed as `dd_above*`. *Same on all rows*", "°C·days", "Y"),
+  c("`gs_<w>_days_above00` ... `35`", "time spent within the window in the 1 °C bands centred above *T*, that is at *T* + 0.5 °C or more (`days_above05`: 5.5 °C or more), from the sub-daily curve; half a day counts 0.5. *Same on all rows*", "days", "Y")))
+```
+
+## Normals for temperature
+
+```{r t-normals}
+# 00_Functions.R:568-618 (min/max/mean/sd over all reference days of the period), 732-810 (growing season); joined in 03:807-852
+deftab(list(
+  c("`reference_min`, `reference_max`", "lowest and highest daily value over all the days of the reference period that fall in the same month (quarter, ISO week number; all days for yearly rows)", "°C", "Y Q M W"),
+  c("`reference_mean`, `reference_sd`", "mean and standard deviation of those same daily values", "°C", "Y Q M W"),
+  c("`reference_days_bin_*`", "see the temperature bins above", "days", "Y Q M W"),
+  c("`reference_gs_<w>_tmean`", "average over the reference years of `gs_<w>_tmean`", "°C", "Y"),
+  c("`reference_gs_etccdi_avg_start_doy`", "average of the growing-season start over the reference years in which a season started, rounded to a whole day", "day of year", "Y"),
+  c("`reference_gs_etccdi_avg_end_doy`", "average of the growing-season end over the reference years in which the season closed before 31 December, rounded", "day of year", "Y"),
+  c("`reference_gs_etccdi_avg_days`", "average over all reference years of the growing-season length (0 in a year without a season), rounded", "days", "Y")))
+```
+
+`reference_min` and `reference_max` are the extremes over the whole reference period (for a
+July row, the coldest and the hottest July day of `r ref_txt`), not averages of yearly
+extremes.
+
+# Precipitation variables {#sec-precip}
+
+Precipitation is in millimetres (1 mm = 1 litre per square metre). A **wet day** is a day with
+at least 1 mm of precipitation; a **dry day** has less than 1 mm.
+
+```{r p-vars}
+# 03_Time_Aggreg.R:967-1071 (monthly, quarterly, yearly), 1211-1241 (weekly), 1112-1148 (windows)
+deftab(list(
+  c("`wet_days`", "number of wet days (≥ 1 mm) in the period", "days", "Y Q M W"),
+  c("`dry_days`", "number of dry days (< 1 mm); `wet_days` + `dry_days` = days in the period", "days", "Y Q M W"),
+  c("`wet10mm_days`", "number of days with at least 10 mm", "days", "Y Q M W"),
+  c("`wet20mm_days`", "number of days with at least 20 mm", "days", "Y Q M W"),
+  c("`total_precip_wet_days`", "total precipitation fallen on wet days; days below 1 mm are not counted", "mm", "Y Q M W"),
+  c("`R90p`, `R95p`, `R99p`", "total precipitation fallen on **very wet days**: days whose amount exceeds the 90th (95th, 99th) percentile of wet-day amounts at that grid cell over the reference period", "mm", "Y Q M W"),
+  c("`Max_CDD`", "longest run of consecutive dry days within the period", "days", "Y Q M W"),
+  c("`Max_CWD`", "longest run of consecutive wet days within the period", "days", "Y Q M W"),
+  c("`gs_<w>_precip_total`", "total precipitation within the growing-season window `<w>`, all days included (also those below 1 mm)", "mm", "Y")))
+```
+
+Two details matter when comparing frequencies. First, the thresholds of `R90p`, `R95p` and
+`R99p` are the same at every frequency: they come from all the wet days of the reference
+period, whatever the month. A monthly `R95p` is therefore the rain fallen that month on days
+that are very wet *by the standard of the whole year*. Second, the runs of `Max_CDD` and
+`Max_CWD` are cut at the boundaries of the period: a dry spell from 20 June to 15 July counts
+as 11 days in June, 15 days in July, and 26 days in the yearly row.
+
+```{r p-normals}
+# 00_Functions.R:823-1073 (precipitation normals; wet-day percentiles per period); R9xp thresholds: 03:159-167
+deftab(list(
+  c("`reference_avg_wet_days`, `reference_avg_dry_days`, `reference_avg_wet10mm_days`, `reference_avg_wet20mm_days`", "average over the reference years of the corresponding count, for the same month (quarter, ISO week number, year)", "days", "Y Q M W"),
+  c("`reference_avg_total_precip_wet_days`", "average over the reference years of `total_precip_wet_days`, for the same month (quarter, week, year)", "mm", "Y Q M W"),
+  c("`reference_PREC0.90P`, `reference_PREC0.95P`, `reference_PREC0.99P`", "90th, 95th and 99th percentiles of wet-day amounts over the reference period, for the same month (quarter, week); on yearly rows, over all wet days: these are the thresholds of `R90p`, `R95p`, `R99p`", "mm", "Y Q M W"),
+  c("`reference_gs_<w>_precip_total`", "average over the reference years of `gs_<w>_precip_total`", "mm", "Y")))
+```
+
+# Which variable at which frequency
+
+```{r families}
+# Every column of every dataset must match exactly one family below: the render stops otherwise.
+w <- "(mar_oct|apr_oct|mar_aug|apr_sep|etccdi)"
+fam <- data.table(rbind(
+  c("Identifiers and time keys", "^(unit_id|unit_label|year|month|quarter|week|week_start|freq|variable|statistic|reference_period)$", "both"),
+  c("min, max, mean, sd", "^(min|max|mean|sd)$", "temperature"),
+  c("cold_days, hot_days", "^(cold|hot)_days$", "temperature"),
+  c("days_bin_*", "^days_bin_", "temperature"),
+  c("dd_above*", "^dd_above[0-9]+$", "temperature"),
+  c("late_frost events: n_events, any, first_doy, last_doy", "^late_frost_(n_events|any|first_doy|last_doy)$", "temperature"),
+  c("late_frost intensity, last spring frost, warm spell", "^late_frost_(intensity_ddays|last_spring_doy|warm_spell_start)$", "temperature"),
+  c("gsl_days, gsl_start_doy, gsl_end_doy", "^gsl_(days|start_doy|end_doy)$", "temperature"),
+  c("gs_<w>_tmean", paste0("^gs_", w, "_tmean$"), "temperature"),
+  c("gs_<w>_dd_above*", paste0("^gs_", w, "_dd_above[0-9]+$"), "temperature"),
+  c("gs_<w>_days_above*", paste0("^gs_", w, "_days_above[0-9]+$"), "temperature"),
+  c("reference_min, _max, _mean, _sd", "^reference_(min|max|mean|sd)$", "temperature"),
+  c("reference_days_bin_*", "^reference_days_bin_", "temperature"),
+  c("reference_gs_<w>_tmean", paste0("^reference_gs_", w, "_tmean$"), "temperature"),
+  c("reference_gs_etccdi_avg_*", "^reference_gs_etccdi_avg_(start_doy|end_doy|days)$", "temperature"),
+  c("wet_days, dry_days", "^(wet|dry)_days$", "precipitation"),
+  c("wet10mm_days, wet20mm_days", "^wet(10|20)mm_days$", "precipitation"),
+  c("total_precip_wet_days", "^total_precip_wet_days$", "precipitation"),
+  c("R90p, R95p, R99p", "^R(90|95|99)p$", "precipitation"),
+  c("Max_CDD, Max_CWD", "^Max_C(D|W)D$", "precipitation"),
+  c("gs_<w>_precip_total", paste0("^gs_", w, "_precip_total$"), "precipitation"),
+  c("reference_avg_*", "^reference_avg_(wet_days|dry_days|total_precip_wet_days|wet10mm_days|wet20mm_days)$", "precipitation"),
+  c("reference_PREC0.90P, 0.95P, 0.99P", "^reference_PREC0\\.9[059]P$", "precipitation"),
+  c("reference_gs_<w>_precip_total", paste0("^reference_gs_", w, "_precip_total$"), "precipitation")
+))
+setnames(fam, c("family", "regex", "var"))
+
+schemas <- rbindlist(lapply(c("temperature", "precipitation"), function(v) rbindlist(lapply(freqs_all, function(fr) {
+  d <- ds_dir(v, params$map_level, fr)
+  if (!dir.exists(d)) return(NULL)
+  data.table(var = v, freq = fr, col = open_dataset(d)$schema$names)
+}))))
+schemas[, family := vapply(col, function(cc) {
+  hit <- fam$family[vapply(fam$regex, function(r) grepl(r, cc), logical(1))]
+  if (length(hit) == 1L) hit else if (length(hit) == 0L) NA_character_ else paste(hit, collapse = " + ")
+}, character(1))]
+undocumented <- schemas[is.na(family) | grepl(" \\+ ", family)]
+if (nrow(undocumented)) stop("Columns not covered by exactly one documented family: ",
+                             paste(unique(undocumented$col), collapse = ", "))
+```
+
+Every column of the eight datasets of a spatial level belongs to one of the families below
+(the four spatial levels have the same columns). The table shows at which frequencies each
+family appears, and how many columns it holds.
+
+```{r availability}
+av <- schemas[family != "Identifiers and time keys", .N, by = .(var, family, freq)]
+av_w <- dcast(av, var + family ~ freq, value.var = "N", fill = 0)
+for (f in freqs_all) if (!f %in% names(av_w)) av_w[, (f) := 0L]
+av_w[, ord := match(family, fam$family)]
+setorder(av_w, ord)
+show <- function(n) ifelse(n > 0, as.character(n), "--")
+kbl(av_w[, .(Group = ifelse(var == "temperature", "Temperature", "Precipitation"),
+             `Column family` = texcode(family),
+             Yearly = show(yearly), Quarterly = show(quarterly),
+             Monthly = show(monthly), Weekly = show(weekly))],
+    format = "latex", booktabs = TRUE, linesep = "", align = "llrrrr", escape = FALSE,
+    caption = "Number of columns of each family, by frequency (-- = absent)") |>
+  column_spec(2, width = "8.2cm") |>
+  kable_styling(font_size = 8.5, latex_options = "HOLD_position") |>
+  collapse_rows(columns = 1, latex_hline = "major", valign = "top")
+```
+
+The pattern is simple. Everything that describes the weather of a period (statistics, days
+above thresholds, bins, degree days, late-frost events, wet and dry days, precipitation
+amounts and spells) is available at all four frequencies. Everything that describes the
+**year as a season** (growing season length and windows, late-frost intensity and last
+spring frost) exists only on yearly rows, because it is defined over a whole year.
+
+\newpage
+
+# The data at a glance
+
+```{r glance-data}
+lvl <- params$map_level
+yt <- ds_open("temperature", lvl, "yearly") |>
+  filter(year == y2) |>
+  select(unit_id, unit_label, statistic, mean, gsl_days, late_frost_n_events,
+         starts_with("dd_above"), starts_with("days_bin_")) |>
+  collect() |> as.data.table()
+yp <- ds_open("precipitation", lvl, "yearly") |>
+  filter(year == y2) |>
+  select(unit_id, total_precip_wet_days, wet_days) |> collect() |> as.data.table()
+
+shp_file <- c(pra = "pra.shp", ra = "ra.shp", codes_postaux = "codes_postaux.shp", communes = "communes.shp")[[lvl]]
+id_col   <- c(pra = "code_insee", ra = "name_insee", codes_postaux = "ID_Num", communes = "insee")[[lvl]]
+shp <- st_read(file.path(root, "data", "shapefiles", shp_file), quiet = TRUE)
+shp$unit_id <- as.character(shp[[id_col]])
+shp <- shp[shp$unit_id %in% yt$unit_id, ]
+
+map_one <- function(dt, col, title, lab, palette = "viridis", direction = 1) {
+  g <- merge(shp, dt[, c("unit_id", col), with = FALSE], by = "unit_id")
+  ggplot(g) + geom_sf(aes(fill = .data[[col]]), colour = NA) +
+    scale_fill_viridis_c(option = palette, direction = direction, name = lab) +
+    labs(title = title) + theme_guide +
+    theme(axis.text = element_blank(), panel.grid = element_blank(),
+          legend.key.height = unit(0.25, "cm"), legend.key.width = unit(1.1, "cm"))
+}
+# three areas: coldest, median and warmest yearly mean temperature
+ranked <- yt[statistic == "daily_mean"][order(mean)]
+pick <- ranked[c(1, ceiling(nrow(ranked) / 2), nrow(ranked)), .(unit_id, unit_label)]
+pick[, area := factor(paste0(unit_label, " (", c("coldest", "median", "warmest"), ")"),
+                      levels = paste0(unit_label, " (", c("coldest", "median", "warmest"), ")"))]
+```
+
+The figures are drawn from this edition, at the level of the `r levels_all[[lvl]]`. They show
+what the variables look like, not the climate of a particular year.
+
+```{r fig-maps, fig.width=7.4, fig.height=8.4, fig.cap=sprintf("Four yearly variables, %s, %d", levels_all[[lvl]], y2)}
+m1 <- map_one(yt[statistic == "daily_mean"], "mean", "Mean temperature (daily_mean row, mean)", "°C", "inferno")
+m2 <- map_one(yt[statistic == "daily_mean"], "gsl_days", "Growing season length (gsl_days)", "days", "viridis")
+m3 <- map_one(yt[statistic == "daily_mean"], "late_frost_n_events", "Late-frost events (late_frost_n_events)", "events", "mako", -1)
+m4 <- map_one(yp, "total_precip_wet_days", "Precipitation on wet days (total_precip_wet_days)", "mm", "mako", -1)
+(m1 | m2) / (m3 | m4)
+```
+
+```{r bins-dd-data}
+bin_cols <- grep("^days_bin_", names(yt), value = TRUE)
+bl <- melt(yt[unit_id %in% pick$unit_id & statistic == "daily_maximum", c("unit_id", bin_cols), with = FALSE],
+           id.vars = "unit_id", variable.name = "bin", value.name = "days")
+bl[, lower := fcase(bin == "days_bin_below_0", -1, bin == "days_bin_above_35", 35,
+                    default = as.numeric(sub("^days_bin_([0-9]+)_[0-9]+$", "\\1", bin)))]
+bl <- merge(bl, pick, by = "unit_id")
+dd_cols <- grep("^dd_above[0-9]+$", names(yt), value = TRUE)
+dl <- melt(yt[unit_id %in% pick$unit_id & statistic == "daily_mean", c("unit_id", dd_cols), with = FALSE],
+           id.vars = "unit_id", variable.name = "thr", value.name = "dd")
+dl[, thr := as.integer(sub("dd_above", "", thr))]
+dl <- merge(dl, pick, by = "unit_id")
+```
+
+Figure 2 uses three areas: the coldest, a median and the warmest of `r y2` by mean
+temperature. On the left, the days of the year in each 1 °C bin of daily maximum temperature
+(`days_bin_*` on the `daily_maximum` row); the bars of each area add up to the number of days
+in the year. On the right, the yearly degree days above each threshold from 0 to 35 °C
+(`dd_above00` to `dd_above35`), which decrease as the threshold rises.
+
+```{r fig-bins-dd, fig.width=7.4, fig.height=3.6, fig.cap=sprintf("Temperature bins and degree days for three areas, %d", y2)}
+area_cols <- c("#2471a3", "grey35", "#c0392b")
+b1 <- ggplot(bl, aes(lower + 0.5, days, fill = area)) +
+  geom_col(position = "identity", alpha = 0.55, width = 1) +
+  scale_fill_manual(values = area_cols, name = NULL) +
+  labs(x = "daily maximum temperature (°C, 1 °C bins; leftmost bar: below 0)", y = "days",
+       title = "Days in each bin (days_bin_*)") +
+  theme_guide + theme(legend.position = "none")
+b2 <- ggplot(dl, aes(thr, dd, colour = area)) + geom_line(linewidth = 0.6) +
+  scale_colour_manual(values = area_cols, name = NULL) +
+  labs(x = "threshold T (°C)", y = "°C·days", title = "Degree days above T (dd_above*)") +
+  theme_guide + theme(legend.position = "none")
+leg <- ggplot(pick, aes(x = 0, y = 0, colour = area)) + geom_point(shape = 15, size = 4, alpha = 0) +
+  scale_colour_manual(values = area_cols, name = NULL) +
+  guides(colour = guide_legend(nrow = 1, override.aes = list(alpha = 1))) + theme_void() +
+  theme(legend.position = "inside", legend.position.inside = c(0.5, 0.5),
+        legend.text = element_text(size = 8))
+(b1 | b2) / leg + plot_layout(heights = c(1, 0.08))
+```
+
+```{r series-data}
+wk <- ds_open("temperature", lvl, "weekly") |>
+  filter(unit_id %in% pick$unit_id) |>
+  select(unit_id, year, week, week_start, statistic, mean, reference_mean) |>
+  collect() |> as.data.table()
+wk <- merge(wk, pick, by = "unit_id")
+wk[, stat := factor(c(daily_minimum = "Tmin", daily_mean = "Tmean", daily_maximum = "Tmax")[statistic],
+                    levels = c("Tmax", "Tmean", "Tmin"))]
+mp <- ds_open("precipitation", lvl, "monthly") |>
+  filter(unit_id %in% pick$unit_id) |>
+  select(unit_id, year, month, total_precip_wet_days, reference_avg_total_precip_wet_days) |>
+  collect() |> as.data.table()
+mp <- merge(mp, pick, by = "unit_id")
+mp[, date := as.Date(sprintf("%d-%02d-15", year, month))]
+```
+
+Figure 3 follows the same three areas through time. The weekly series show the three
+temperature statistics (`mean` on each `statistic` row), with the weekly normals of Tmin and
+Tmax (`reference_mean`) as dotted lines. The bars show monthly precipitation on wet days
+(`total_precip_wet_days`), with the monthly normal
+(`reference_avg_total_precip_wet_days`) as a black mark.
+
+```{r fig-series, fig.width=7.4, fig.height=7.6, fig.cap="Weekly temperature and monthly precipitation for three areas"}
+cols <- c(Tmax = "#c0392b", Tmean = "grey25", Tmin = "#2471a3")
+p1 <- ggplot(wk, aes(as.Date(week_start), mean, colour = stat)) +
+  geom_line(linewidth = 0.4) +
+  geom_line(data = wk[stat != "Tmean"], aes(y = reference_mean, group = stat),
+            linetype = "dotted", linewidth = 0.45) +
+  scale_colour_manual(values = cols, name = NULL) +
+  facet_wrap(~area, ncol = 1) +
+  labs(x = NULL, y = "°C", title = "Weekly mean of each daily statistic (dotted: weekly normal)") +
+  theme_guide
+p2 <- ggplot(mp, aes(date, total_precip_wet_days)) +
+  geom_col(fill = "#7fa7c4", width = 25) +
+  geom_errorbar(aes(ymin = reference_avg_total_precip_wet_days, ymax = reference_avg_total_precip_wet_days),
+                width = 22, linewidth = 0.6, colour = "black") +
+  facet_wrap(~area, ncol = 1) +
+  labs(x = NULL, y = "mm", title = "Monthly precipitation on wet days (black mark: monthly normal)") +
+  theme_guide
+p1 / p2 + plot_layout(heights = c(1.15, 1))
+```
+
+\newpage
+
+# Appendix: complete column lists {.unnumbered}
+
+The lists below are read from the files of this edition, in the order of the columns in the
+files. Numbered series are shortened: `dd_above00 ... dd_above35 (36)` stands for the 36
+columns `dd_above00`, `dd_above01`, ..., `dd_above35`.
+
+```{r appendix, results="asis"}
+compress <- function(cols) {
+  pat <- gsub("[0-9]+", "#", cols)
+  out <- character(0)
+  for (p in unique(pat)) {
+    cc <- cols[pat == p]
+    out <- c(out, if (length(cc) == 1L) texcode(cc) else
+      sprintf("%s \\ldots{} %s (%d)", texcode(cc[1]), texcode(cc[length(cc)]), length(cc)))
+  }
+  out
+}
+cat("```{=latex}\n\\small\n")
+for (v in c("temperature", "precipitation")) for (fr in freqs_all) {
+  cc <- schemas[var == v & freq == fr, col]
+  if (!length(cc)) next
+  cat(sprintf("\n\\textbf{%s, %s} (%d columns): ", tools::toTitleCase(v), fr, length(cc)))
+  cat(paste(compress(cc), collapse = ", "), "\n\n")
+}
+cat("\\normalsize\n```\n")
+```
