@@ -1,10 +1,21 @@
 #===============================================================================
-# Description: Validate the spatially aggregated outputs of 04_Spat_Aggreg.R
+# Description: Validate the spatially aggregated outputs of 04_Spat_Aggreg.R, and
+# check the raw daily data visually
 #
 # What it does (all results go to output/validation/):
+#   Descriptive statistics table, computed first: one row per frequency x statistic x
+#      variable at the chosen spatial level, over all units and periods: N, NA, min, Q1,
+#      median, mean, Q3, max, sd. The `flag` column points at rows to look at; a flag is
+#      not necessarily an error:
+#        ALL NA / INFINITE   no value at all / at least one infinite value
+#        OUT OF RANGE        min or max outside the plausible range (section 3)
+#        ALL ZERO            normal for extreme temperature bins and thresholds (e.g.
+#                            dd_above35), suspicious for anything else
+#        CONSTANT            the same non-zero value everywhere
+#        HAS NA              normal for dates of events that did not happen
 #   0) Inventory of every Parquet dataset in data/final matching the run tag:
 #      year partitions present, rows per year, rows per period constant over time.
-#   1) Detailed checks at one spatial level (default: codes postaux), year by year,
+#   1) Detailed checks at the chosen spatial level (default: codes postaux), year by year,
 #      for every frequency (yearly / quarterly / monthly / weekly):
 #        - structure: same units every year, no duplicated unit x period x statistic,
 #          expected periods (ISO weeks with the right Monday), rows = units x stats x periods
@@ -22,14 +33,19 @@
 #   3) Figures: France-wide yearly series (PNG); a 10-year sample of weekly and monthly
 #      series for a few postal codes (PNG + interactive HTML with hover values, to compare
 #      with weather-station observations).
+#   4) Visual check of the RAW daily data (data/source/) for one year: quarterly maps,
+#      daily series at the grid cell nearest to Paris-Montsouris (year and one month),
+#      yearly precipitation at the cells nearest to 10 weather stations.
 #
 # Output files (output/validation/):
+#   descriptive_stats_<level>_<period>_reference_<ref>.csv
 #   validation_results.csv     one row per check x dataset x year
 #   validation_summary.csv     checks that FAILED or WARNED, aggregated over years
 #   inventory_rows_per_year.csv
-#   *.png, *.html
+#   *.png, *.html           figures of the final data
+#   *.pdf, precipitation_stations.csv   visual check of the raw data
 #
-# Reads Parquet one year partition at a time, so memory stays bounded.
+# Reads Parquet a few columns (table) or one year (checks) at a time, so memory stays bounded.
 #===============================================================================
 
 # Clean memory
@@ -41,7 +57,7 @@ dir <- list()
 dir$root <- if (nzchar(Sys.getenv("ERA5_PROJECT_ROOT"))) Sys.getenv("ERA5_PROJECT_ROOT") else here::here()
 dir$script <- here::here(dir$root, "script")
 source(here::here(dir$script, "00_Functions.R"))
-pacman::p_load(arrow, data.table, lubridate, ggplot2, plotly, htmlwidgets)
+pacman::p_load(arrow, data.table, lubridate, ggplot2, plotly, htmlwidgets, tidyverse, sf, rnaturalearth, rnaturalearthdata)
 
 set.seed(20261106) # used only to draw the random postal codes for the figures
 
@@ -54,12 +70,14 @@ end_year <- 2024
 start_reference_year <- 2023
 end_reference_year <- 2024
 
-level <- "codes_postaux"        # detailed checks: "codes_postaux" / "communes" / "pra" / "ra"
+level <- "codes_postaux"        # table and detailed checks: "codes_postaux" / "communes" / "pra" / "ra"
 freqs <- c("yearly", "quarterly", "monthly", "weekly")
 check_years <- start_year:end_year  # all years; e.g. c(1960, 1975, 1990, 2003, 2025) for a quick run
 
 data_start <- as.Date(sprintf("%d-01-01", start_year)) # first / last day of the daily data,
 data_end <- as.Date(sprintf("%d-12-31", end_year))     # used for the expected ISO weeks
+
+columns_per_read <- 25  # descriptive table: columns loaded together; lower it if memory runs out
 
 inventory_all_datasets <- TRUE  # step 0 over every level (only reads row counts)
 
@@ -76,6 +94,13 @@ plot_units <- c(
   "74400" = "Chamonix"
 )
 n_random_units <- 2  # plus this many postal codes drawn at random
+
+# Visual check of the raw daily data (section 9)
+raw_visual_check <- TRUE
+raw_year <- 2023       # its files must be in data/source/
+raw_month <- 7         # month shown day by day (7 = July)
+station_lon <- 2.337   # Paris-Montsouris
+station_lat <- 48.821
 
 # Tolerances (values are stored as float32)
 tol_days <- 0.01   # day counts
@@ -110,6 +135,8 @@ chk <- function(check, dataset, year, ok, worst = NA_real_, note = "", warn_only
 }
 
 max_abs <- function(x) { x <- abs(x[is.finite(x)]); if (length(x)) max(x) else NA_real_ }
+
+temp_stats <- c("daily_minimum", "daily_mean", "daily_maximum")
 
 period_key <- c(yearly = NA, quarterly = "quarter", monthly = "month", weekly = "week")
 
@@ -149,7 +176,116 @@ invariant_pattern <- "^(dd_above|days_above|late_frost|gsl_|gs_.*_(dd_above|days
 legit_na_pattern <- "^(late_frost_(first|last)_doy|late_frost_last_spring_doy|late_frost_warm_spell_start|gsl_(start|end)_doy|late_frost_intensity_ddays)$"
 
 #===============================================================================
-# 3) Step 0 -- inventory of every dataset of the run ------
+# 3) Descriptive statistics table ------
+#===============================================================================
+
+# Plausible range of each group of variables. The FIRST matching pattern applies.
+# Patterns are tested on the column name without its "reference_" prefix, so a
+# normal has the range of its variable. Wide physical limits for France: they catch
+# wrong units (Kelvin, metres), sums taken for means and dates out of the calendar,
+# not unusual weather. days_max / rain_max: days and mm in one period.
+plausible_ranges <- function(days_max, rain_max) tribble(
+  ~pattern,                                          ~range_low, ~range_high,
+  # Temperature
+  "^(min|max|mean)$|_tmean$",                        -45,        48,            # degrees C
+  "^sd$",                                            0,          20,            # degrees C
+  "^(cold|hot)_days$|^days_bin_",                    0,          days_max,      # days
+  "days_above[0-9]+$",                               0,          366,           # days
+  "dd_above[0-9]+$",                                 0,          48 * days_max, # degree days
+  "^late_frost_any$",                                0,          1,             # 0/1, averaged over cells
+  "^late_frost_n_events$",                           0,          20,            # events
+  "^late_frost_(first|last|last_spring)_doy$",       60,         182,           # day of year, March-June
+  "^late_frost_warm_spell_start$",                   1,          366,           # day of year
+  "^late_frost_intensity_ddays$",                    0,          3000,          # degree days
+  "^gsl_days$|^gs_etccdi_avg_days$",                 0,          366,           # days
+  "^gsl_start_doy$|^gs_etccdi_avg_start_doy$",       1,          366,           # day of year
+  "^gsl_end_doy$|^gs_etccdi_avg_end_doy$",           183,        367,           # day of year, 367 = never closed, leap year
+  # Precipitation
+  "^(avg_)?(wet|dry|wet10mm|wet20mm)_days$",         0,          days_max,      # days
+  "^Max_C[DW]D$",                                    0,          days_max,      # days
+  "^(avg_)?total_precip_wet_days$|^R9[059]p$|_precip_total$", 0, rain_max,      # mm
+  "^PREC0\\.9[059]P$",                               0,          300            # mm per day
+)
+
+describe_column <- function(z) {
+  ok <- z[is.finite(z)]
+  q <- if (length(ok)) quantile(ok, c(0, 0.25, 0.5, 0.75, 1), names = FALSE) else rep(NA_real_, 5)
+  list(
+    n = length(z), n_na = sum(is.na(z)), pct_na = 100 * mean(is.na(z)), n_infinite = sum(is.infinite(z)),
+    min = q[1], q1 = q[2], median = q[3], mean = if (length(ok)) mean(ok) else NA_real_,
+    q3 = q[4], max = q[5], sd = if (length(ok) > 1) sd(ok) else NA_real_
+  )
+}
+
+# Descriptive table of one dataset (all its variables, by statistic)
+describe_dataset <- function(var, freq) {
+  ds <- open_dataset(here(dir$final, ds_name(var, level, freq)))
+  id_cols <- c("unit_id", "unit_label", "year", "month", "quarter", "week", "week_start",
+               "freq", "variable", "statistic", "reference_period")
+  vars <- setdiff(names(ds), id_cols)
+  out <- list()
+  for (s in if (var == "temperature") temp_stats else "daily_sum") {
+    message("Describing ", ds_name(var, level, freq), " / ", s, " (", length(vars), " variables)")
+    for (cols in split(vars, ceiling(seq_along(vars) / columns_per_read))) {
+      dt <- dplyr::collect(dplyr::select(dplyr::filter(ds, statistic == s), dplyr::all_of(cols)))
+      out[[length(out) + 1L]] <- rbindlist(lapply(cols, function(cc) {
+        c(list(freq = freq, dataset = var, statistic = s, variable = cc), describe_column(dt[[cc]]))
+      }))
+      rm(dt); gc(verbose = FALSE)
+    }
+  }
+  out <- rbindlist(out)
+
+  ranges <- plausible_ranges(
+    days_max = c(yearly = 366, quarterly = 92, monthly = 31, weekly = 7)[[freq]],
+    rain_max = c(yearly = 4000, quarterly = 2000, monthly = 1000, weekly = 500)[[freq]]
+  )
+  range_row <- vapply(sub("^reference_", "", out$variable), function(v) {
+    hit <- which(vapply(ranges$pattern, grepl, logical(1), x = v))
+    if (length(hit)) hit[1] else NA_integer_
+  }, integer(1), USE.NAMES = FALSE)
+  if (anyNA(range_row)) {
+    stop("No plausible range defined in section 3 for: ", paste(unique(out$variable[is.na(range_row)]), collapse = ", "))
+  }
+  out[, `:=`(range_low = ranges$range_low[range_row], range_high = ranges$range_high[range_row])]
+
+  out[, flag := fcase(
+    n_na == n,                                           "ALL NA",
+    n_infinite > 0,                                      "INFINITE",
+    min < range_low - tol_val | max > range_high + tol_val, "OUT OF RANGE",
+    min == 0 & max == 0,                                 "ALL ZERO",
+    min == max,                                          "CONSTANT",
+    n_na > 0,                                            "HAS NA",
+    default = ""
+  )]
+  out[]
+}
+
+descriptive <- list()
+for (freq in freqs) {
+  for (var in c("temperature", "precipitation")) {
+    if (!dir.exists(here(dir$final, ds_name(var, level, freq)))) next # recorded as FAIL in step 1
+    descriptive[[paste(var, freq)]] <- describe_dataset(var, freq)
+  }
+}
+descriptive <- rbindlist(descriptive)
+if (nrow(descriptive) == 0L) stop("No dataset found for level '", level, "' and ", run_tag, ": run 04_Spat_Aggreg.R first")
+
+round_cols <- c("pct_na", "min", "q1", "median", "mean", "q3", "max", "sd")
+fwrite(copy(descriptive)[, (round_cols) := lapply(.SD, round, 4), .SDcols = round_cols],
+       here(dir$validation, sprintf("descriptive_stats_%s_%s.csv", level, run_tag)))
+
+options(width = 200) # keep each printed row on one line
+cat("\n================ DESCRIPTIVE STATISTICS ================\n")
+cat(nrow(descriptive), "rows. Rows per flag:\n")
+print(dcast(descriptive[, .N, by = .(freq, flag = fifelse(flag == "", "(none)", flag))], flag ~ freq, value.var = "N", fill = 0))
+cat("\nFlagged variables, all-zero bins and thresholds left out:\n")
+print(descriptive[flag != "" & !(flag == "ALL ZERO" & grepl("days_bin_|_above[0-9]+$", variable)),
+                  .(freq, statistic, variable, pct_na = round(pct_na, 1), min, median, max, range_low, range_high, flag)],
+      nrows = 500)
+
+#===============================================================================
+# 4) Step 0 -- inventory of every dataset of the run ------
 #===============================================================================
 
 expected_units <- c(communes = 34955, codes_postaux = 5876, pra = 712, ra = 540) # from the shapefiles (handoff 2026-11-04)
@@ -191,7 +327,7 @@ for (d in inv_dirs) {
 inventory <- rbindlist(inventory)
 fwrite(inventory, here(dir$validation, "inventory_rows_per_year.csv"))
 
-# Stage 05 (wide tables) for this run?
+# Stage 05 (wide tables) for this run? Optional stage: INFO if absent
 wide_dirs <- list.dirs(here(dir$final, "wide"), recursive = FALSE)
 rec("inventory: stage 05 wide tables present", "wide/", NA, 16,
     16 - sum(grepl(run_tag, basename(wide_dirs))),
@@ -199,7 +335,7 @@ rec("inventory: stage 05 wide tables present", "wide/", NA, 16,
     note = sprintf("%d of 16 wide datasets found for %s", sum(grepl(run_tag, basename(wide_dirs))), run_tag))
 
 #===============================================================================
-# 4) Step 1 -- detailed checks, year by year ------
+# 5) Step 1 -- detailed checks, year by year ------
 #===============================================================================
 
 first_units <- list()  # units of the first checked year, per dataset
@@ -208,8 +344,6 @@ ref_snap <- list()     # reference_* columns of the first checked year, per data
 agg <- list()          # sums of additive columns per unit x statistic x year, per var x freq
 panel_temp <- list()   # yearly panel for step 2
 panel_precip <- list()
-
-temp_stats <- c("daily_minimum", "daily_mean", "daily_maximum")
 
 for (yr in check_years) {
   for (var in c("temperature", "precipitation")) {
@@ -228,7 +362,7 @@ for (yr in check_years) {
       nd <- days_in_period(dt, freq, yr)
       stats_expected <- if (var == "temperature") temp_stats else "daily_sum"
 
-      #--- 4.1 Structure ---------------------------------------------------------
+      #--- 5.1 Structure ---------------------------------------------------------
       units <- sort(unique(dt$unit_id))
       if (is.null(first_units[[nm]])) first_units[[nm]] <- units
       diff_units <- c(setdiff(units, first_units[[nm]]), setdiff(first_units[[nm]], units))
@@ -257,7 +391,7 @@ for (yr in check_years) {
         chk("periods as expected", nm, yr, setequal(unique(dt[[pk]]), seq_len(n_periods(freq, yr))))
       }
 
-      #--- 4.2 Missing / infinite values -----------------------------------------
+      #--- 5.2 Missing / infinite values -----------------------------------------
       label_cols <- c("unit_id", "unit_label", "month", "quarter", "week", "week_start", "freq",
                       "variable", "statistic", "reference_period", "year")
       value_cols <- setdiff(names(dt), label_cols)
@@ -291,7 +425,7 @@ for (yr in check_years) {
         chk("label columns filled", nm, yr, !is.na(dt$variable) & !is.na(dt$reference_period))
       }
 
-      #--- 4.3 Reference columns identical in every year -------------------------
+      #--- 5.3 Reference columns identical in every year -------------------------
       ref_cols <- grep("^reference_", num_cols, value = TRUE)
       if (length(ref_cols)) {
         cur <- dt[, c(keys, ref_cols), with = FALSE]
@@ -304,7 +438,7 @@ for (yr in check_years) {
             note = paste(head(names(dmax)[which(dmax > tol_val)], 5), collapse = " "))
       }
 
-      #--- 4.4 Temperature --------------------------------------------------------
+      #--- 5.4 Temperature --------------------------------------------------------
       if (var == "temperature") {
 
         bin_cols <- grep("^days_bin_", names(dt), value = TRUE)
@@ -407,7 +541,7 @@ for (yr in check_years) {
         }
       }
 
-      #--- 4.5 Precipitation ------------------------------------------------------
+      #--- 5.5 Precipitation ------------------------------------------------------
       if (var == "precipitation") {
         chk("wet + dry days = days in period", nm, yr, abs(dt$wet_days + dt$dry_days - nd) <= tol_days,
             worst = max_abs(dt$wet_days + dt$dry_days - nd))
@@ -447,7 +581,7 @@ for (yr in check_years) {
   }
 }
 
-#--- 4.6 Sum of months / quarters / ISO weeks vs the year ---------------------------
+#--- 5.6 Sum of months / quarters / ISO weeks vs the year ---------------------------
 for (var in c("temperature", "precipitation")) {
   y <- rbindlist(agg[[paste(var, "yearly")]])
   if (!nrow(y)) next
@@ -469,7 +603,7 @@ for (var in c("temperature", "precipitation")) {
 }
 
 #===============================================================================
-# 5) Step 2 -- time-series checks on the yearly panel ------
+# 6) Step 2 -- time-series checks on the yearly panel ------
 #===============================================================================
 
 panel_temp <- rbindlist(panel_temp)
@@ -555,7 +689,7 @@ if (nrow(panel_precip)) {
 }
 
 #===============================================================================
-# 6) Write results ------
+# 7) Write results ------
 #===============================================================================
 
 results <- rbindlist(results)
@@ -576,10 +710,10 @@ cat("\nFAIL / WARN (aggregated over years):\n")
 print(summary_tab, nrows = 500)
 
 #===============================================================================
-# 7) Figures ------
+# 8) Figures ------
 #===============================================================================
 
-# 7.1 France-wide yearly series
+# 8.1 France-wide yearly series
 if (nrow(panel_temp)) {
   p_nat <- ggplot(nat, aes(year, mean, colour = statistic)) +
     geom_line() + geom_point(size = 0.8) +
@@ -596,7 +730,7 @@ if (nrow(panel_precip)) {
   ggsave(here(dir$validation, "france_yearly_precipitation.png"), p_natp, width = 9, height = 4, bg = "transparent")
 }
 
-# 7.2 Sample of postal codes, 10 years
+# 8.2 Sample of postal codes, 10 years
 d_tw <- here(dir$final, ds_name("temperature", level, "weekly"))
 py1 <- as.integer(plot_years[1])
 all_labels <- unique(dplyr::collect(dplyr::distinct(dplyr::select(
@@ -695,6 +829,340 @@ for (freq in c("weekly", "monthly")) {
   } else {
     saveWidget(fig, out_html, selfcontained = FALSE, libdir = "html_libs")
   }
+}
+
+#===============================================================================
+# 9) Visual check of the raw daily data ------
+#
+# Maps and series drawn from the downloaded daily files (data/source/), for one
+# year, to compare ERA5-Land with weather-station records. Independent of the
+# spatial level and of the run tag. Skipped if raw_visual_check is FALSE.
+#===============================================================================
+
+if (raw_visual_check) {
+
+raw_params <- tribble(
+  ~variable,        ~statistic,
+  "2m_temperature", "daily_minimum",
+  "2m_temperature", "daily_maximum",
+  "total_precipitation", "daily_sum"
+)
+raw_start <- make_date(raw_year, 1, 1)
+raw_end <- make_date(raw_year, 12, 31)
+
+#===============================================================================
+# 9.1) Combine all ncdf files in a dataframe to get all daily observations 
+# in a single object and then compute monthly, quarterly and yearly aggregates
+# for temperature and precipitation ------
+#===============================================================================
+
+# Loop for each row in params
+weather_list <- raw_params %>%
+  # filter(variable %in% c("total_precipitation")) %>% 
+  mutate(
+    output = map2(variable, statistic, ~{
+      # 1) Process ERA5 files
+      df_weather <- process_era5_files(
+        source_dir = dir$source,
+        variable = .x,
+        statistic = .y,
+        start_date = raw_start,
+        end_date = raw_end
+      ) %>%
+        do.call(rbind, .) %>%
+        mutate(variable = .x, statistic = .y)
+    })
+  )
+
+temperature_min_df <- weather_list %>%
+  filter(variable == "2m_temperature", statistic == "daily_minimum") %>%
+  dplyr::select(output) %>%
+  unnest(cols = output) %>%
+  mutate(
+    temp_C = `2m_temperature_daily_minimum` - 273.15
+  ) %>% 
+  dplyr::select(x, y, date, variable, statistic, file, temp_C)
+
+temperature_max_df <- weather_list %>%
+  filter(variable == "2m_temperature", statistic == "daily_maximum") %>%
+  dplyr::select(output) %>%
+  unnest(cols = output) %>%
+  mutate(
+    temp_C = `2m_temperature_daily_maximum` - 273.15,
+    file_tmax = file
+  ) %>% 
+  dplyr::select(x, y, date, variable, statistic, file, temp_C)
+
+# Merge all temperature statistics into one wide daily table
+temperature_df <- temperature_min_df %>%
+  bind_rows(temperature_max_df) %>% 
+  mutate(
+    year = year(date),
+    quarter = quarter(date),
+    month = month(date),
+    day = day(date),
+    doy = yday(date)
+  )
+
+precipitation_df <- weather_list %>% 
+  filter(variable == "total_precipitation") %>% 
+  dplyr::select(output) %>%
+  unnest(cols= output) %>% 
+  mutate(
+    year = year(date),
+    quarter = quarter(date),
+    month = month(date),
+    day = day(date),
+    doy = yday(date)
+  )
+
+#===============================================================================
+# 9.2) Map average of weather variables over quarter for France on a given year---
+#===============================================================================
+
+# ---- 1. Contour de la France metropolitaine (habillage des cartes) ----------
+france_sf <- ne_countries(scale = "medium", country = "France", returnclass = "sf") |>
+  st_crop(xmin = -6, xmax = 10, ymin = 41, ymax = 52)  # exclut les DROM-COM
+
+# ---- 2. Fonction generique : carte trimestrielle -----------------------------
+# df          : tibble avec x, y, quarter, (statistic), et value_col
+# value_col   : nom (chaine) de la colonne a moyenner, ex. "temp_C"
+# legend_lab  : titre de la legende
+plot_quarterly_map <- function(df, value_col, legend_lab, palette = "viridis") {
+  
+  group_vars <- c("x", "y", "quarter")
+  has_multi_stat <- "statistic" %in% names(df) && n_distinct(df$statistic) > 1
+  if (has_multi_stat) group_vars <- c(group_vars, "statistic")
+  
+  df_q <- df |>
+    group_by(across(all_of(group_vars))) |>
+    summarise(value = mean(.data[[value_col]], na.rm = TRUE), .groups = "drop") |>
+    mutate(quarter_lab = paste0("T", quarter))
+  
+  p <- ggplot(df_q, aes(x = x, y = y, fill = value)) +
+    geom_tile() +
+    geom_sf(data = france_sf, inherit.aes = FALSE, fill = NA,
+            colour = "black", linewidth = 0.3) +
+    coord_sf(xlim = range(df_q$x), ylim = range(df_q$y), expand = FALSE) +
+    scale_fill_viridis_c(option = palette, name = legend_lab) +
+    labs(x = NULL, y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank(),
+          strip.text = element_text(face = "bold"),
+          axis.text.x = element_text(size = 7, angle = 45, hjust = 1))
+  
+  if (has_multi_stat) {
+    p <- p + facet_grid(statistic ~ quarter_lab)
+  } else {
+    p <- p + facet_wrap(~quarter_lab, nrow = 2)
+  }
+  p
+}
+
+# ---- 3. Temperature (moyenne des min/max journaliers, par trimestre) --------
+p_temp <- plot_quarterly_map(
+  temperature_df,
+  value_col  = "temp_C",
+  legend_lab = "Temperature\nmoyenne (\u00b0C)"
+)
+if (interactive()) print(p_temp)
+ggsave(here(dir$validation, "cartes_trimestrielles_temperature.pdf"), p_temp,
+       width = 9, height = 7, device = cairo_pdf)
+
+# ---- 4. Precipitations (cumul journalier moyen, par trimestre) --------------
+p_precip <- plot_quarterly_map(
+  precipitation_df,
+  value_col  = "total_precipitation_daily_sum",
+  legend_lab = "Precipitations\nmoyennes (mm/j)"
+)
+if (interactive()) print(p_precip)
+ggsave(here(dir$validation, "cartes_trimestrielles_precipitations.pdf"), p_precip,
+       width = 9, height = 4.5, device = cairo_pdf)
+
+#===============================================================================
+# 9.3) Time series of daily observations of weather variable for a single cell over one year---
+#===============================================================================
+
+# ---- 0. Coordonnees de la station de reference -------------------------------
+# station_lon, station_lat : voir la section 1 (Parameters)
+
+# ---- 1. Cellule de grille la plus proche (distance euclidienne lon/lat) -----
+nearest_cell <- temperature_df |>
+  distinct(x, y) |>
+  mutate(dist = sqrt((x - station_lon)^2 + (y - station_lat)^2)) |>
+  slice_min(dist, n = 1)
+
+cat("Cellule retenue : x =", nearest_cell$x, ", y =", nearest_cell$y,
+    " (distance =", round(nearest_cell$dist, 3), "\u00b0)\n")
+
+# ---- 2. Extraction de la serie et mise en forme (min / max) -----------------
+ts_df <- temperature_df |>
+  semi_join(nearest_cell, by = c("x", "y")) |>
+  mutate(stat_lab = case_when(
+    str_detect(statistic, regex("min", ignore_case = TRUE)) ~ "Minimum",
+    str_detect(statistic, regex("max", ignore_case = TRUE)) ~ "Maximum",
+    TRUE ~ statistic
+  ))
+
+prec_df <- precipitation_df |> 
+  semi_join(nearest_cell, by = c("x", "y")) 
+
+# ---- 3. Graphique -------------------------------------------------------------
+p_ts <- ggplot(ts_df, aes(x = date, y = temp_C, colour = stat_lab)) +
+  geom_line(linewidth = 0.4) +
+  scale_colour_manual(values = c("Minimum" = "#2c7bb6", "Maximum" = "#d7191c"),
+                      name = NULL) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%b") +
+  labs(
+    title    = "Temperatures journalieres - cellule la plus proche de Paris-Montsouris",
+    subtitle = paste0("x = ", nearest_cell$x, ", y = ", nearest_cell$y),
+    x = NULL, y = "Temperature (\u00b0C)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "top")
+
+if (interactive()) print(p_ts)
+ggsave(here(dir$validation, "serie_montsouris_temperature.pdf"), p_ts,
+       width = 10, height = 5, device = cairo_pdf)
+
+p_prec <- ggplot(prec_df, aes(x = date, y = total_precipitation_daily_sum)) +
+  geom_line(linewidth = 0.4) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%b") +
+  labs(
+    title    = "Cumul de précipitations journalières - cellule la plus proche de Paris-Montsouris",
+    subtitle = paste0("x = ", nearest_cell$x, ", y = ", nearest_cell$y),
+    x = NULL, y = "Précipitations (mm/j)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "top")
+
+if (interactive()) print(p_prec)
+ggsave(here(dir$validation, "serie_montsouris_precipitation.pdf"), p_prec,
+       width = 10, height = 5, device = cairo_pdf)
+
+
+#===============================================================================
+# 9.4) Time series of daily observations of weather variable for a single cell over one month---
+#===============================================================================
+
+
+mois_labels <- c("janvier", "fevrier", "mars", "avril", "mai", "juin",
+                 "juillet", "aout", "septembre", "octobre", "novembre",
+                 "decembre")
+mois_nom <- mois_labels[raw_month]
+
+# ---- 2. Temperature : min/max journaliers du mois, valeurs annotees ---------
+temp_month <- temperature_df |>
+  semi_join(nearest_cell, by = c("x", "y")) |>
+  filter(year == raw_year, month == raw_month) |>
+  mutate(stat_lab = case_when(
+    str_detect(statistic, regex("min", ignore_case = TRUE)) ~ "Minimum",
+    str_detect(statistic, regex("max", ignore_case = TRUE)) ~ "Maximum",
+    TRUE ~ statistic
+  ))
+
+n_days <- max(temp_month$day, na.rm = TRUE)
+
+p_temp_month <- ggplot(temp_month, aes(x = day, y = temp_C, colour = stat_lab)) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1.6) +
+  geom_text(aes(label = round(temp_C, 1)), vjust = -1, size = 2.6,
+            show.legend = FALSE) +
+  scale_colour_manual(values = c("Minimum" = "#2c7bb6", "Maximum" = "#d7191c"),
+                      name = NULL) +
+  scale_x_continuous(breaks = 1:n_days, limits = c(0.5, n_days + 0.5),
+                     expand = expansion(mult = 0.02)) +
+  labs(
+    title    = paste0("Temperatures journalieres - ", mois_nom, " ", raw_year),
+    subtitle = paste0("Cellule la plus proche de Paris-Montsouris (x = ",
+                      nearest_cell$x, ", y = ", nearest_cell$y, ")"),
+    x = paste0("Jour de ", mois_nom), y = "Temperature (\u00b0C)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "top")
+
+if (interactive()) print(p_temp_month)
+ggsave(here(dir$validation, paste0("zoom_", mois_nom, "_temperature.pdf")), p_temp_month,
+       width = 11, height = 5, device = cairo_pdf)
+
+# ---- 3. Precipitations : cumul journalier du mois, valeurs annotees ---------
+precip_month <- precipitation_df |>
+  semi_join(nearest_cell, by = c("x", "y")) |>
+  filter(year == raw_year, month == raw_month)
+
+p_precip_month <- ggplot(precip_month,
+                         aes(x = day, y = total_precipitation_daily_sum)) +
+  geom_col(fill = "#2c7bb6", width = 0.7) +
+  geom_text(aes(label = round(total_precipitation_daily_sum, 1)),
+            vjust = -0.4, size = 2.6) +
+  scale_x_continuous(breaks = 1:n_days, limits = c(0.5, n_days + 0.5),
+                     expand = expansion(mult = 0.02)) +
+  labs(
+    title    = paste0("Precipitations journalieres - ", mois_nom, " ", raw_year),
+    subtitle = paste0("Cellule la plus proche de Paris-Montsouris (x = ",
+                      nearest_cell$x, ", y = ", nearest_cell$y, ")"),
+    x = paste0("Jour de ", mois_nom), y = "Precipitations (mm)"
+  ) +
+  theme_minimal(base_size = 11)
+
+if (interactive()) print(p_precip_month)
+ggsave(here(dir$validation, paste0("zoom_", mois_nom, "_precipitations.pdf")), p_precip_month,
+       width = 11, height = 5, device = cairo_pdf)
+
+#===============================================================================
+# 9.5) Table for aggregated precipitations over a given year for 10 cells close to ten weather stations
+#===============================================================================
+
+
+# ---- 0. Stations de reference (a adapter librement) --------------------------
+  stations_ref <- tribble(
+    ~station,                 ~lon,    ~lat,
+    "Paris-Montsouris",        2.337,  48.821,
+    "Lille-Lesquin",           3.097,  50.570,
+    "Strasbourg-Entzheim",     7.640,  48.550,
+    "Brest-Guipavas",         -4.412,  48.444,
+    "Rennes-Saint-Jacques",   -1.734,  48.069,
+    "Bordeaux-Merignac",      -0.691,  44.831,
+    "Toulouse-Blagnac",        1.379,  43.629,
+    "Marseille-Marignane",     5.216,  43.437,
+    "Lyon-Bron",                4.947,  45.728,
+    "Clermont-Ferrand",        3.149,  45.786
+  )
+
+# ---- 1. Cellule de grille la plus proche pour chaque station -----------------
+grid_cells <- precipitation_df |> distinct(x, y)
+
+nearest_cells <- stations_ref |>
+  rowwise() |>
+  mutate(
+    cellule = grid_cells |>
+      mutate(dist_deg = sqrt((x - lon)^2 + (y - lat)^2)) |>
+      slice_min(dist_deg, n = 1) |>
+      list()
+  ) |>
+  ungroup() |>
+  unnest(cellule)
+
+# ---- 2. Cumul annuel des precipitations, par cellule --------------------------
+precip_cumulee_cellule <- precipitation_df |>
+  group_by(x, y, year) |>
+  filter(total_precipitation_daily_sum > 1) |> 
+  summarise(
+    precip_cumulee_mm = sum(total_precipitation_daily_sum, na.rm = TRUE),
+    n_jours_observes  = n(),
+    .groups = "drop"
+  )
+
+# ---- 3. Table finale : une ligne par station -----------------------------------
+precip_stations_france <- nearest_cells |>
+  left_join(precip_cumulee_cellule, by = c("x", "y")) |>
+  arrange(year, station) |>
+  dplyr::select(station, lon, lat, x, y, dist_deg, year, precip_cumulee_mm, n_jours_observes)
+
+cat("\nRaw data: precipitation on days > 1 mm at the grid cells nearest to 10 stations,", raw_year, "\n")
+print(precip_stations_france, n = Inf)
+fwrite(precip_stations_france, here(dir$validation, "precipitation_stations.csv"))
+
 }
 
 message("Validation done. Results in ", dir$validation)
