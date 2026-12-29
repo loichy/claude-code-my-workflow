@@ -45,14 +45,21 @@ params <- tribble(
   "total_precipitation", "daily_sum"
 )
 
+# Temperature statistics that get normals: the downloaded ones plus daily_mean,
+# which has no source files (ERA5-Land does not provide it) and is derived from
+# Tmin/Tmax in Step A below. Kept out of `params`, which lists files to read.
+params_temperature <- params %>%
+  filter(variable == "2m_temperature") %>%
+  bind_rows(tibble(variable = "2m_temperature", statistic = "daily_mean"))
+
 #===============================================================================
 # 1) Combine all ncdf files in a dataframe to get all daily observations 
 # in a single object and then compute historical weather for temperature ------
 #===============================================================================
 
 # Temperature first
-start_date <- ymd("1971-01-01")
-end_date <- ymd("2000-12-31")
+start_date <- ymd("2023-01-01")
+end_date <- ymd("2024-12-31")
 
 # Number of grid cells processed together. Every normal is computed cell by
 # cell, so the grid is split into blocks of contiguous cells and the blocks are
@@ -135,22 +142,27 @@ gs_windows <- readRDS(file.path(
 ))
 
 # --- Step B: Loop over each temperature statistic and compute normals
-climate_normals_temperature <- params %>%
-  filter(
-    variable == "2m_temperature",
-    # statistic == "daily_mean"
-  ) %>%
+climate_normals_temperature <- params_temperature %>%
   mutate(
     output = map2(variable, statistic, ~{
       
-      # 1) This block's daily ERA5 data (read once before the loop)
-      df_weather <- raw_block[[paste(.x, .y, sep = "_")]] %>%
+      # 1) This block's daily data: read once before the loop, except daily_mean,
+      # which is mean_C_sine from Step A (already in Celsius) -- the same series
+      # 03_Time_Aggreg.R uses for its daily_mean rows
+      is_derived <- .y == "daily_mean"
+      df_weather <- if (is_derived) {
+        dplyr::select(degree_day_exposure_ref, x, y, date, mean_C_sine)
+      } else {
+        raw_block[[paste(.x, .y, sep = "_")]]
+      }
+      df_weather <- df_weather %>%
         mutate(variable = .x, statistic = .y)
 
       # 2) Compute normals function in script 00_Functions.R
       compute_temperature_normals_dt(
         df = df_weather,
-        value_col = paste(.x, .y, sep = "_"),
+        value_col = if (is_derived) "mean_C_sine" else paste(.x, .y, sep = "_"),
+        already_celsius = is_derived,
         rolling_window = 7,
         percentiles = c(0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99),
         gs_windows = gs_windows
@@ -167,11 +179,7 @@ all_gs_temp <- map_dfr(climate_normals_temperature$output, "gs_temp_normals", .i
 
 # join with params by id
 # First: add id to params too
-params2 <- params %>%
-  filter(
-  variable == "2m_temperature",
-  # statistic == "daily_mean"
-  ) %>%
+params2 <- params_temperature %>%
   mutate(id = as.character(row_number()))
 
 # Now left join:

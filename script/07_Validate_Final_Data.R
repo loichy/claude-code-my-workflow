@@ -49,10 +49,10 @@ set.seed(20261106) # used only to draw the random postal codes for the figures
 # 1) Parameters ------
 #===============================================================================
 
-start_year <- 1960
-end_year <- 2025
-start_reference_year <- 1961
-end_reference_year <- 1990
+start_year <- 2023
+end_year <- 2024
+start_reference_year <- 2023
+end_reference_year <- 2024
 
 level <- "codes_postaux"        # detailed checks: "codes_postaux" / "communes" / "pra" / "ra"
 freqs <- c("yearly", "quarterly", "monthly", "weekly")
@@ -64,7 +64,7 @@ data_end <- as.Date(sprintf("%d-12-31", end_year))     # used for the expected I
 inventory_all_datasets <- TRUE  # step 0 over every level (only reads row counts)
 
 # Figures: 10-year window and postal codes near Météo-France synoptic stations
-plot_years <- 2015:2024
+plot_years <- max(2015, start_year):min(2024, end_year)
 plot_units <- c(
   "75014" = "Paris-Montsouris",
   "29490" = "Brest-Guipavas",
@@ -147,9 +147,6 @@ invariant_pattern <- "^(dd_above|days_above|late_frost|gsl_|gs_.*_(dd_above|days
 # late_frost_intensity_ddays is NA when the last spring frost has no warm spell before it
 # (compute_late_frost_intensity_dt in 00_Functions.R), e.g. in mountain units.
 legit_na_pattern <- "^(late_frost_(first|last)_doy|late_frost_last_spring_doy|late_frost_warm_spell_start|gsl_(start|end)_doy|late_frost_intensity_ddays)$"
-
-# daily_mean rows: 02 computes no daily_mean normals or percentiles, so these are NA by design
-daily_mean_na_pattern <- "^(reference_|cold_days$|hot_days$)"
 
 #===============================================================================
 # 3) Step 0 -- inventory of every dataset of the run ------
@@ -269,15 +266,13 @@ for (yr in check_years) {
         sub <- dt[statistic == s, ..num_cols]
         na_n <- vapply(sub, function(z) sum(is.na(z)), numeric(1))
         inf_n <- vapply(sub, function(z) sum(is.infinite(z)), numeric(1))
-        # daily_mean has no normals / percentiles: reference_*, cold_days, hot_days expected NA
-        expected_na <- grepl(legit_na_pattern, names(na_n)) |
-          (s == "daily_mean" & grepl(daily_mean_na_pattern, names(na_n)))
+        expected_na <- grepl(legit_na_pattern, names(na_n))
         bad_na <- na_n[na_n > 0 & !expected_na]
         rec(sprintf("no NA in value columns [%s]", s), nm, yr, length(num_cols), length(bad_na),
             worst = if (length(bad_na)) max(bad_na) / nrow(sub) else 0,
             status = if (length(bad_na)) "WARN" else "PASS",
             note = if (length(bad_na)) paste(head(sprintf("%s:%d", names(bad_na), bad_na), 8), collapse = " ") else "")
-        all_na <- names(na_n)[na_n == nrow(sub) & !(s == "daily_mean" & grepl(daily_mean_na_pattern, names(na_n)))]
+        all_na <- names(na_n)[na_n == nrow(sub)]
         rec(sprintf("no all-NA column [%s]", s), nm, yr, length(num_cols), length(all_na),
             status = if (length(all_na)) "FAIL" else "PASS", note = paste(head(all_na, 8), collapse = " "))
         rec(sprintf("no infinite value [%s]", s), nm, yr, length(num_cols), sum(inf_n > 0),
@@ -293,9 +288,7 @@ for (yr in check_years) {
         }
       }
       if ("variable" %in% names(dt)) {
-        n_lab <- dt[statistic == "daily_mean", sum(is.na(variable) | is.na(reference_period))]
-        if (n_lab > 0) rec("label columns filled", nm, yr, nrow(dt), n_lab, status = "INFO",
-                           note = "variable / reference_period NA on daily_mean rows (known; 05 drops them)")
+        chk("label columns filled", nm, yr, !is.na(dt$variable) & !is.na(dt$reference_period))
       }
 
       #--- 4.3 Reference columns identical in every year -------------------------
@@ -409,6 +402,7 @@ for (yr in check_years) {
         if (freq == "yearly") {
           panel_temp[[as.character(yr)]] <- dt[, .(unit_id, unit_label, statistic, year = yr, min, mean, max,
                                                    reference_mean, cold_days, hot_days,
+                                                   reference_cold_days, reference_hot_days,
                                                    dd_above10, gsl_days, late_frost_n_events)]
         }
       }
@@ -489,16 +483,22 @@ if (nrow(panel_temp)) {
   cnt <- panel_temp[statistic == "daily_minimum", .N, by = unit_id]
   chk("panel: each unit observed in every checked year", nm, NA, cnt$N == length(check_years))
 
-  # Anomaly vs normals averages ~0 over the reference period (tmin, tmax have normals)
+  # Anomaly vs normals averages ~0 over the reference period (all three statistics)
   if (all(ref_years %in% check_years)) {
-    bias <- panel_temp[year %in% ref_years & statistic != "daily_mean",
+    bias <- panel_temp[year %in% ref_years,
                        .(bias = mean(mean - reference_mean)), by = .(unit_id, statistic)]
     chk("mean anomaly over reference period ~ 0 (|bias| <= 0.05 C)", nm, NA, abs(bias$bias) <= 0.05,
         worst = max_abs(bias$bias))
+    # reference_cold_days / reference_hot_days = mean of cold_days / hot_days over the reference period
+    bias_ch <- panel_temp[year %in% ref_years,
+                          .(cold = mean(cold_days - reference_cold_days), hot = mean(hot_days - reference_hot_days)),
+                          by = .(unit_id, statistic)]
+    chk("cold / hot days anomaly over reference period ~ 0 (|bias| <= 0.01 day)", nm, NA,
+        c(abs(bias_ch$cold) <= 0.01, abs(bias_ch$hot) <= 0.01), worst = max_abs(c(bias_ch$cold, bias_ch$hot)))
     # cold / hot days use the 10th / 90th daily percentiles of the reference period:
     # over that period they should average ~10% of the days (36.5 per year)
     ch <- panel_temp[year %in% ref_years, .(cold = mean(cold_days), hot = mean(hot_days)), by = .(unit_id, statistic)]
-    for (s in setdiff(temp_stats, "daily_mean")) { # daily_mean: no percentiles, cold/hot are NA
+    for (s in temp_stats) {
       x <- ch[statistic == s]
       chk(sprintf("cold / hot days ~ 10%% of days over reference period, in [30, 43] [%s]", s), nm, NA,
           c(x$cold >= 30 & x$cold <= 43, x$hot >= 30 & x$hot <= 43), warn_only = TRUE,

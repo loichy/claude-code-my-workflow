@@ -48,10 +48,10 @@ dir.create(dir$wide, recursive = TRUE, showWarnings = FALSE)
 # 1) Periods and levels to join (must match the files written by 04) ------
 #===============================================================================
 
-start_year <- "1970"
-end_year <- "2025"
-start_reference_year <- "1971"
-end_reference_year <- "2000"
+start_year <- "2023"
+end_year <- "2024"
+start_reference_year <- "2023"
+end_reference_year <- "2024"
 
 spatial_levels <- c("communes", "codes_postaux", "pra", "ra")
 frequencies <- c("yearly", "quarterly", "monthly", "weekly")

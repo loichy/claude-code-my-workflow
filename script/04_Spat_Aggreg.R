@@ -68,10 +68,10 @@ spatial_units <- tribble(
 for (lvl in spatial_units$level) {
   spatial_agg_era5(
     source_dir = dir$prepared,
-    start_year = "1970",
-    end_year = "2025",
-    start_reference_year = "1971",
-    end_reference_year = "2000",
+    start_year = "2023",
+    end_year = "2024",
+    start_reference_year = "2023",
+    end_reference_year = "2024",
     spatial_level = lvl,
     spatial_units = spatial_units
   )

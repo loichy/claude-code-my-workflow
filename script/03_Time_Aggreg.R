@@ -52,8 +52,8 @@ params <- tribble( # Comment to remove statistics you don't want
 )
 
 # Period of analysis
-start_date <- ymd("1970-01-01")
-end_date <- ymd("2025-12-31")
+start_date <- ymd("2023-01-01")
+end_date <- ymd("2024-12-31")
 
 # Late frost parameters
 LATE_FROST_WARM_THRESHOLD <- 5 # in °C, minimum daily temperature for at least X consecutive days, after which a frost day is considered a late frost
@@ -63,8 +63,8 @@ LATE_FROST_WINDOW_MONTHS  <- 3:6 # months during which a late frost can occur (f
 # Reference period:
 # Must be sure that there are data files for climate normales on this period
 # If not, generate the normales with script "02_WeatherNormals.R"
-start_date_normals <- "1971"
-end_date_normals <- "2000"
+start_date_normals <- "2023"
+end_date_normals <- "2024"
 
 #===============================================================================
 # 3) Load climatic normales data files  ------
@@ -321,8 +321,8 @@ monthly <- df[
     max = max(temp_C, na.rm = TRUE),
     mean = mean(temp_C, na.rm = TRUE),
     sd = sd(temp_C, na.rm = TRUE),
-    # na.rm for a day with no percentile; NA when no day of the group has one
-    # (daily_mean: 02 computes no daily_mean percentiles), not a false 0
+    # na.rm for a day with no percentile; NA when no day of the group has one,
+    # not a false 0
     cold_days = if (all(is.na(p0.10))) NA_integer_ else sum(temp_C < p0.10, na.rm = TRUE),
     hot_days  = if (all(is.na(p0.90))) NA_integer_ else sum(temp_C > p0.90, na.rm = TRUE)
   ),

@@ -500,7 +500,8 @@ compute_temperature_normals_dt <- function(
     value_col,
     rolling_window = 7,
     percentiles = c(0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99),
-    gs_windows = NULL   # data.table from compute_growing_season_windows(); NULL = skip
+    gs_windows = NULL,  # data.table from compute_growing_season_windows(); NULL = skip
+    already_celsius = FALSE # TRUE when value_col is in Celsius (mean_C_sine), no Kelvin conversion
 ) {
   
   # variable_val = "2m_temperature"
@@ -522,7 +523,7 @@ compute_temperature_normals_dt <- function(
     month = month(date),
     day = day(date),
     doy = yday(date),
-    temp_C = get(value_col) - 273.15
+    temp_C = if (already_celsius) get(value_col) else get(value_col) - 273.15
   )]
   
   # Lookup table for rolling window
@@ -722,11 +723,48 @@ compute_temperature_normals_dt <- function(
     days_bin_above_30 = mean(days_bin_above_30)
   ), by = .(x, y)][, `:=`(freq = "historical")]
   
-  # -------------- Combine stats + bins --------------
+  # -------------- Cold / hot days --------------
+  # Average number of days per period below the 10th / above the 90th
+  # percentile of the calendar day, over the reference years: the normals of
+  # cold_days / hot_days in 03_Time_Aggreg.R, with the same definition (strict
+  # inequalities; 29 Feb = average of the 28 Feb and 1 Mar percentiles).
+  # Skipped if 0.10 and 0.90 are not among the requested `percentiles`.
+  has_extremes <- all(c("10%", "90%") %in% names(rolling))
+  if (has_extremes) {
+    thresholds <- rolling[, .(x, y, month = target_month, day = target_day, p10 = `10%`, p90 = `90%`)]
+    feb29 <- thresholds[(month == 2 & day == 28) | (month == 3 & day == 1),
+                        .(month = 2L, day = 29L, p10 = sum(p10) / 2, p90 = sum(p90) / 2),
+                        by = .(x, y)]
+    thresholds <- rbind(thresholds, feb29, use.names = TRUE)
+    df[thresholds, on = .(x, y, month, day), `:=`(is_cold = temp_C < i.p10, is_hot = temp_C > i.p90)]
+
+    # Count per year x period, then average over the years in which the period
+    # exists. Years with no cold / hot day have a row with 0, so they count.
+    # year_col / weekly_only: see bin_counts() above.
+    extreme_counts <- function(by_cols, freq_name, year_col = "year", weekly_only = FALSE) {
+      tmp <- df[
+        if (weekly_only) complete_week == TRUE else TRUE,
+        .(cold_days = sum(is_cold, na.rm = TRUE), hot_days = sum(is_hot, na.rm = TRUE)),
+        by = c("x", "y", year_col, by_cols)
+      ]
+      tmp[, .(cold_days = mean(cold_days), hot_days = mean(hot_days)), by = c("x", "y", by_cols)][, freq := freq_name][]
+    }
+    combined_extremes <- rbindlist(list(
+      extreme_counts("month", "monthly"),
+      extreme_counts("quarter", "quarterly"),
+      extreme_counts("week", "weekly", year_col = "iso_year", weekly_only = TRUE),
+      extreme_counts(character(0), "historical")
+    ), use.names = TRUE, fill = TRUE)
+  }
+
+  # -------------- Combine stats + bins + cold / hot days --------------
   combined <- rbindlist(list(monthly, quarterly, weekly, historical), use.names = TRUE, fill = TRUE)
   combined_bins <- rbindlist(list(bins_month, bins_quarter, bins_week, bins_historical), use.names = TRUE, fill = TRUE)
 
   final <- merge(combined, combined_bins, by = c("x", "y", "freq", "quarter", "month", "week"), all = TRUE)
+  if (has_extremes) {
+    final <- merge(final, combined_extremes, by = c("x", "y", "freq", "quarter", "month", "week"), all = TRUE)
+  }
   
   
   # -------------- Growing season temperature normals --------------------------
@@ -791,11 +829,19 @@ compute_temperature_normals_dt <- function(
                                    by = .(x, y, year)
     ][, .(gs_etccdi_tmean = mean(gs_etccdi_tmean_yr, na.rm = TRUE)), by = .(x, y)]
     
-    # Average ETCCDI window dates across reference years
+    # Average ETCCDI window dates across reference years. A season that started
+    # and never closed counts with end = start + days (last doy + 1), the same
+    # convention as gsl_end_doy in 03_Time_Aggreg.R; averaging the closed seasons
+    # only would bias the end date early. gs_windows itself keeps NA (= window
+    # runs to year end), which the window filters rely on.
     gs_etccdi_dates <- gs_windows[,
                                   .(
                                     gs_etccdi_avg_start_doy = round(mean(gs_etccdi_start_doy, na.rm = TRUE)),
-                                    gs_etccdi_avg_end_doy   = round(mean(gs_etccdi_end_doy,   na.rm = TRUE)),
+                                    gs_etccdi_avg_end_doy   = round(mean(
+                                      fifelse(!is.na(gs_etccdi_start_doy) & is.na(gs_etccdi_end_doy),
+                                              as.numeric(gs_etccdi_start_doy + gs_etccdi_days),
+                                              as.numeric(gs_etccdi_end_doy)),
+                                      na.rm = TRUE)),
                                     gs_etccdi_avg_days      = round(mean(gs_etccdi_days,       na.rm = TRUE))
                                   ),
                                   by = .(x, y)
@@ -1353,9 +1399,7 @@ spatial_agg_era5 <- function(
 
     # Output label from the SOURCE table name (weather_temperature_* /
     # weather_temperature_weekly_* -> "temperature"), not from the first row's
-    # variable/statistic: one temperature table bundles all three statistics,
-    # and daily_mean rows carry variable = NA (no daily_mean normals), which
-    # previously produced misleading era5_NA_daily_mean_... filenames.
+    # variable/statistic: one temperature table bundles all three statistics.
     var_label <- sub("^weather_([a-z]+)_.*$", "\\1", basename(wdir))
     year_files <- sort(list.files(wdir, pattern = "^[0-9]{4}\\.rds$", full.names = TRUE))
 
@@ -1446,8 +1490,7 @@ spatial_agg_era5 <- function(
           # with a value, and a unit whose cells are all NA stays NA. Weights
           # sum to 1 per unit, so columns without NA are unchanged; the old
           # sum(z * weight, na.rm = TRUE) counted NA cells as 0 (e.g. "no
-          # late-frost event" doy, "season never ends" gsl_end_doy, missing
-          # daily_mean normals all came out as 0 or pulled towards 0).
+          # late-frost event" doy came out as 0 or pulled towards 0).
           out <- weighted[,
                           lapply(.SD, weighted_mean_na, w = weight),
                           by = grouping_vars,
@@ -2320,9 +2363,8 @@ join_spatial_outputs <- function(dir_final, dir_out, spatial_level, freq_label,
     temp   <- as.data.table(collect(filter(temp_ds, year == yr)))
     precip <- as.data.table(collect(filter(precip_ds, year == yr)))
 
-    # reference_period / variable are labels, not keys: daily_mean rows carry
-    # NA for both (02 computes no daily_mean normals), which would otherwise
-    # split each unit x period by statistic. Re-added as a constant below.
+    # reference_period / variable are labels, not keys: dropped here,
+    # reference_period is re-added as a constant below.
     temp[, intersect(c("variable", "reference_period"), names(temp)) := NULL]
     period_keys <- intersect(c("unit_id", "unit_label", "year", "month", "quarter", "week", "week_start", "freq"),
                              names(temp))
